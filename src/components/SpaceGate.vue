@@ -73,13 +73,30 @@ async function handleSubmit() {
       <!-- 顶部品牌标识 -->
       <div class="text-center space-y-2.5">
         <div
-          class="mx-auto w-16 h-16 rounded-[22px] bg-gradient-to-br from-[#FF6A3D] via-tomato-500 to-tomato-600 shadow-card-lg flex items-center justify-center"
+          class="mx-auto w-16 h-16 rounded-[20px] shadow-card-lg overflow-hidden"
           aria-hidden="true"
         >
-          <svg width="38" height="38" viewBox="0 0 64 64" fill="none">
-            <path d="M23 23c0-3 2.5-4.5 2.5-7.5M32 24.5c0-3.5 2.5-5 2.5-8.5M41 23c0-3 2.5-4.5 2.5-7.5" stroke="#FFFFFF" stroke-width="3.6" stroke-linecap="round" />
-            <path d="M14 33h36c0 10.5-8 17.5-18 17.5S14 43.5 14 33Z" fill="#FFFFFF" />
-            <rect x="24" y="49" width="16" height="3.5" rx="1.75" fill="#FFE4D6" />
+          <svg viewBox="0 0 120 120" fill="none" class="w-full h-full">
+            <defs>
+              <linearGradient id="gate-logo-bg" x1="14" y1="10" x2="108" y2="114" gradientUnits="userSpaceOnUse">
+                <stop stop-color="#FF7849" />
+                <stop offset="0.52" stop-color="#F04E23" />
+                <stop offset="1" stop-color="#CC3712" />
+              </linearGradient>
+              <linearGradient id="gate-logo-bowl" x1="60" y1="54" x2="60" y2="96" gradientUnits="userSpaceOnUse">
+                <stop stop-color="#FFFFFF" />
+                <stop offset="1" stop-color="#FFE8DC" />
+              </linearGradient>
+            </defs>
+            <rect width="120" height="120" fill="url(#gate-logo-bg)" />
+            <circle cx="94" cy="24" r="30" fill="#FFFFFF" fill-opacity="0.08" />
+            <path d="M44 43C44 37 49 35 49 29" stroke="#FFFFFF" stroke-opacity="0.9" stroke-width="4.2" stroke-linecap="round" />
+            <path d="M58 41C58 34 63 32 63 25" stroke="#FFFFFF" stroke-opacity="0.95" stroke-width="4.2" stroke-linecap="round" />
+            <path d="M56 54L96 31" stroke="#FFE4D6" stroke-width="4.6" stroke-linecap="round" />
+            <path d="M68 56L100 41" stroke="#FFFFFF" stroke-width="4.6" stroke-linecap="round" />
+            <path d="M24 58H96C96 78 80 92 60 92C40 92 24 78 24 58Z" fill="url(#gate-logo-bowl)" />
+            <rect x="44" y="90" width="32" height="7" rx="3.5" fill="#FFD5C2" />
+            <path d="M36 67C39 76 47 82 57 83" stroke="#F04E23" stroke-opacity="0.16" stroke-width="4" stroke-linecap="round" />
           </svg>
         </div>
         <h1 class="text-2xl font-extrabold tracking-tight text-ink-900">今天吃什么</h1>
