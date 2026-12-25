@@ -21,10 +21,13 @@ import DishCard from './components/DishCard.vue';
 import MealPicker from './components/MealPicker.vue';
 import KitchenDrawer from './components/KitchenDrawer.vue';
 import AddDishModal from './components/AddDishModal.vue';
+import SearchHistory from './components/SearchHistory.vue';
 
 const PAGE_SIZE = 12;
 const DEVICE_ID_KEY = 'fm_device_id';
 const ORDERER_NAME_KEY = 'fm_orderer_name';
+const SEARCH_HISTORY_KEY = 'fm_search_history';
+const HISTORY_LIMIT = 30;
 // 一次浏览共用同一个顺序，换推荐、切分类和翻页都不重新洗牌。
 let homeSeed = 1 + Math.floor(Math.random() * 0xffffffff);
 
@@ -63,6 +66,16 @@ let recommendationSeq = 0;
 const activeCuisine = ref('全部');
 const searchOpen = ref(false);
 const keyword = ref('');
+const searchHistory = ref([]);
+try {
+  const saved = JSON.parse(localStorage.getItem(SEARCH_HISTORY_KEY));
+  if (Array.isArray(saved)) {
+    const terms = saved.filter((term) => typeof term === 'string' && term.trim()).map((term) => term.trim());
+    searchHistory.value = [...new Set(terms)].slice(0, HISTORY_LIMIT);
+  }
+} catch {
+  // 本地存储不可用或数据损坏时，仍可在本次浏览中使用历史。
+}
 
 // 分页状态
 const page = ref(1);
@@ -119,6 +132,7 @@ const toastVisible = ref(false);
 let toastTimer = null;
 let pollTimer = null;
 let searchDebounce = null;
+let lastSearchTerm = '';
 let splashDismissTimer = null;
 let splashFallbackTimer = null;
 let splashRemoveTimer = null;
@@ -203,6 +217,7 @@ function backToTop() {
 
 function openSearch() {
   searchOpen.value = true;
+  if (searchHistory.value.length) scrollPageToTop();
   if (searchBarRef.value) {
     searchBarRef.value.style.display = '';
   }
@@ -210,6 +225,23 @@ function openSearch() {
   nextTick(() => {
     searchInputRef.value?.focus();
   });
+}
+
+function rememberSearch(value) {
+  const term = value.trim();
+  if (!term || term === searchHistory.value[0]) return;
+  searchHistory.value = [term, ...searchHistory.value.filter((item) => item !== term)].slice(0, HISTORY_LIMIT);
+  try {
+    localStorage.setItem(SEARCH_HISTORY_KEY, JSON.stringify(searchHistory.value));
+  } catch {
+    // 仅保留在当前页面。
+  }
+}
+
+function selectHistory(term) {
+  keyword.value = term;
+  rememberSearch(term);
+  searchInputRef.value?.blur();
 }
 
 function closeSearch() {
@@ -321,9 +353,17 @@ function loadNextPage() {
   fetchRecipesPage({ targetPage: page.value + 1, append: true });
 }
 
-watch(keyword, () => {
+watch(keyword, (value, previous, onCleanup) => {
+  // 即时搜索时稍后再记，避免把连续输入的每个字都存为一条历史。
+  if (value.trim()) {
+    const timer = setTimeout(() => rememberSearch(value), 1000);
+    onCleanup(() => clearTimeout(timer));
+  } else if (searchOpen.value && lastSearchTerm === previous.trim()) {
+    rememberSearch(lastSearchTerm);
+  }
   if (searchDebounce) clearTimeout(searchDebounce);
   searchDebounce = setTimeout(() => {
+    lastSearchTerm = value.trim();
     scrollPageToTop();
     page.value = 1;
     hasMore.value = true;
@@ -907,11 +947,13 @@ onUnmounted(() => {
                 ref="searchInputRef"
                 v-model="keyword"
                 type="search"
+                autocomplete="off"
                 enterkeyhint="search"
                 aria-label="搜索菜名、别名、食材或菜系"
                 placeholder="搜菜名、别名、食材或菜系"
                 class="w-full h-10 pl-9 pr-3 rounded-2xl bg-white border border-cream-300 text-sm text-ink-900 focus:outline-none focus:border-warm-500"
-                @keydown.enter="searchInputRef?.blur()"
+                @keydown.enter="!$event.isComposing && searchInputRef?.blur()"
+                @blur="rememberSearch(keyword)"
                 @keydown.esc="closeSearch"
               />
             </div>
@@ -990,6 +1032,12 @@ onUnmounted(() => {
         class="flex-1 px-4 pt-3.5"
         :class="showBar ? 'pb-28' : 'pb-10'"
       >
+        <SearchHistory
+          v-if="searchOpen && !keyword.trim() && searchHistory.length"
+          :terms="searchHistory"
+          @select="selectHistory"
+        />
+
         <!-- 首屏加载骨架屏 -->
         <div v-if="loadingInitial" class="grid grid-cols-2 gap-3">
           <div
