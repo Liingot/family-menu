@@ -8,11 +8,28 @@ import {
   listOpenRecipes,
   proxyRecipeImage,
 } from '../server/open-recipes.js';
+import { createScopedKV, createSpace } from '../server/space.js';
 import { handleApiRequest } from '../server/router.js';
 
-async function callApi(kv, { path: reqPath, method = 'GET', body }) {
+const defaultSpaces = new WeakMap();
+
+async function ensureDefaultSpace(kv) {
+  let id = defaultSpaces.get(kv);
+  if (!id) {
+    const created = await createSpace(kv, 'test-default-home');
+    id = created.spaceId;
+    defaultSpaces.set(kv, id);
+  }
+  return id;
+}
+
+async function callApi(kv, { path: reqPath, method = 'GET', body, spaceId, skipSpace = false }) {
   const headers = new Headers();
   if (body !== undefined) headers.set('content-type', 'application/json');
+  if (!skipSpace) {
+    const resolvedSpace = spaceId !== undefined ? spaceId : await ensureDefaultSpace(kv);
+    if (resolvedSpace) headers.set('X-Family-Space', resolvedSpace);
+  }
   const request = new Request(`https://menu.liingot.dpdns.org${reqPath}`, {
     method,
     headers,
@@ -413,28 +430,30 @@ test('双人「我也想吃（+1）」投票、撤回不误删及强制移除逻
   assert.equal(step5.data.selection.items.length, 0);
 });
 
-test('自定义上传菜品默认归入「小李家常菜」且不再强行排在全部首页第一位', async () => {
+test('自定义上传菜品默认归入「私房菜」且不再强行排在全部首页第一位', async () => {
   const kv = createMemoryKV();
   const created = await callApi(kv, {
     path: '/api/custom-dishes',
     method: 'POST',
     body: {
-      name: '秘制小李红烧肉',
+      name: '秘制私房红烧肉',
       selectNow: false,
     },
   });
   assert.equal(created.response.status, 201);
-  assert.equal(created.data.dish.cuisine, '小李家常菜');
+  assert.equal(created.data.dish.cuisine, '私房菜');
 
-  // 全部首页第 1 位不应被自创菜霸占，且顶部 Tab 含「小李家常菜」计数
-  const home = await listOpenRecipes({ kv, cuisine: '全部', page: 1, pageSize: 12 });
+  // 全部首页第 1 位不应被自创菜霸占，且顶部 Tab 含「私房菜」计数
+  const spaceId = await ensureDefaultSpace(kv);
+  const scoped = createScopedKV(kv, spaceId);
+  const home = await listOpenRecipes({ kv: scoped, cuisine: '全部', page: 1, pageSize: 12 });
   assert.notEqual(home.items[0].id, created.data.dish.id);
-  const customTab = home.cuisines.find((c) => c.name === '小李家常菜');
+  const customTab = home.cuisines.find((c) => c.name === '私房菜');
   assert.ok(customTab);
   assert.equal(customTab.count, 1);
 
-  // 切换到「小李家常菜」Tab 可直接查看所有自定义菜品
-  const brandList = await listOpenRecipes({ kv, cuisine: '小李家常菜', page: 1, pageSize: 12 });
+  // 切换到「私房菜」Tab 可直接查看所有自定义菜品
+  const brandList = await listOpenRecipes({ kv: scoped, cuisine: '私房菜', page: 1, pageSize: 12 });
   assert.equal(brandList.items.length, 1);
   assert.equal(brandList.items[0].id, created.data.dish.id);
 });
@@ -648,4 +667,169 @@ test('删除自建菜后仍能看历史，复点跳过已删除的菜，日期�
   assert.equal((await repeat(date)).response.status, 404);
   assert.equal((await repeat('2026-02-29')).response.status, 400);
   assert.equal((await call('/api/calendar?month=2026-13')).response.status, 400);
+});
+
+test('家庭口令鉴权拦截未授权请求，创建防撞车、加入防输错', async () => {
+  const kv = createMemoryKV();
+
+  // 未携带空间头访问业务接口全部拦截 401
+  for (const reqPath of ['/api/recipes', '/api/selection', '/api/calendar?month=2026-12']) {
+    const res = await callApi(kv, { path: reqPath, skipSpace: true });
+    assert.equal(res.response.status, 401);
+    assert.equal(res.data.code, 'SPACE_REQUIRED');
+  }
+
+  // 伪造不存在的合法格式 spaceId 同样拒绝
+  const fakeRes = await callApi(kv, {
+    path: '/api/selection',
+    spaceId: '0123456789abcdef01234567',
+  });
+  assert.equal(fakeRes.response.status, 401);
+
+  // 口令过短拒绝
+  const shortRes = await callApi(kv, {
+    path: '/api/space/create',
+    method: 'POST',
+    body: { passcode: '123' },
+    skipSpace: true,
+  });
+  assert.equal(shortRes.response.status, 400);
+
+  // 加入不存在的口令返回 404
+  const missingJoin = await callApi(kv, {
+    path: '/api/space/join',
+    method: 'POST',
+    body: { passcode: '不存在的家庭口令' },
+    skipSpace: true,
+  });
+  assert.equal(missingJoin.response.status, 404);
+
+  // 正常创建成功
+  const created = await callApi(kv, {
+    path: '/api/space/create',
+    method: 'POST',
+    body: { passcode: '番茄-7406' },
+    skipSpace: true,
+  });
+  assert.equal(created.response.status, 201);
+  assert.match(created.data.spaceId, /^[0-9a-f]{24}$/);
+
+  // 重复创建相同口令返回 409 防撞车
+  const dup = await callApi(kv, {
+    path: '/api/space/create',
+    method: 'POST',
+    body: { passcode: '番茄-7406' },
+    skipSpace: true,
+  });
+  assert.equal(dup.response.status, 409);
+
+  // 使用相同口令加入返回同一 spaceId，校验接口有效
+  const joined = await callApi(kv, {
+    path: '/api/space/join',
+    method: 'POST',
+    body: { passcode: '番茄-7406' },
+    skipSpace: true,
+  });
+  assert.equal(joined.response.status, 200);
+  assert.equal(joined.data.spaceId, created.data.spaceId);
+
+  const verify = await callApi(kv, {
+    path: '/api/space/verify',
+    spaceId: created.data.spaceId,
+  });
+  assert.equal(verify.data.valid, true);
+});
+
+test('多家庭口令完全隔离：选菜、买菜、日历、私房菜与实拍图互不可见', async () => {
+  const kv = createMemoryKV();
+  const tinyPng =
+    'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=';
+
+  const homeA = (await callApi(kv, {
+    path: '/api/space/create',
+    method: 'POST',
+    body: { passcode: '小李家-1001' },
+    skipSpace: true,
+  })).data.spaceId;
+  const homeB = (await callApi(kv, {
+    path: '/api/space/create',
+    method: 'POST',
+    body: { passcode: '老王家-2002' },
+    skipSpace: true,
+  })).data.spaceId;
+  assert.notEqual(homeA, homeB);
+
+  const apiA = (opts) => callApi(kv, { ...opts, spaceId: homeA });
+  const apiB = (opts) => callApi(kv, { ...opts, spaceId: homeB });
+
+  // 1. 家庭 A 添加私房菜（含实拍图）并加入菜单、修改人数、添加额外买菜项、标记已做好写入日历
+  const customA = await apiA({
+    path: '/api/custom-dishes',
+    method: 'POST',
+    body: {
+      name: '家庭A专属秘制排骨',
+      ingredients: ['排骨 500g'],
+      steps: ['排骨焯水后慢炖40分钟出锅'],
+      imageDataUrl: tinyPng,
+      selectNow: true,
+      orderedById: 'u-a',
+      orderedBy: 'A家',
+    },
+  });
+  assert.equal(customA.response.status, 201);
+  const dishA = customA.data.dish;
+  assert.match(dishA.image, new RegExp(`\\?space=${homeA}$`));
+
+  await apiA({ path: '/api/shopping', method: 'PATCH', body: { action: 'people', people: 4 } });
+  await apiA({ path: '/api/shopping', method: 'PATCH', body: { action: 'add', name: '牛奶 2 盒' } });
+  await apiA({ path: `/api/selection/${dishA.id}`, method: 'PATCH', body: { done: true } });
+
+  // 2. 验证家庭 B 完全看不到家庭 A 的任何数据
+  const selB = await apiB({ path: '/api/selection?shopping=1' });
+  assert.equal(selB.data.selection.items.length, 0);
+  assert.equal(selB.data.shopping.items.length, 0);
+
+  const recipesB = await apiB({ path: `/api/recipes?cuisine=${encodeURIComponent('私房菜')}` });
+  assert.equal(recipesB.data.items.length, 0);
+
+  const month = new Date(Date.now() + 8 * 3600000).toISOString().slice(0, 7);
+  const calB = await apiB({ path: `/api/calendar?month=${month}` });
+  assert.deepEqual(calB.data.days, {});
+
+  // 家庭 B 无法读取家庭 A 的自建菜详情，也无法用自己的 space 读或删家庭 A 的图片/菜品
+  const detailFromB = await apiB({ path: `/api/recipes/detail?id=${encodeURIComponent(dishA.id)}` });
+  assert.equal(detailFromB.response.status, 404);
+
+  const delFromB = await apiB({ path: `/api/custom-dishes/${dishA.id}`, method: 'DELETE' });
+  assert.equal(delFromB.response.status, 404);
+
+  const imgPathOnly = dishA.image.split('?')[0];
+  const imgFromB = await handleApiRequest({
+    request: new Request(`https://menu.liingot.dpdns.org${imgPathOnly}?space=${homeB}`),
+    env: { FAMILY_MENU_KV: kv },
+  });
+  assert.equal(imgFromB.status, 404);
+
+  const imgNoSpace = await handleApiRequest({
+    request: new Request(`https://menu.liingot.dpdns.org${imgPathOnly}`),
+    env: { FAMILY_MENU_KV: kv },
+  });
+  assert.equal(imgNoSpace.status, 401);
+
+  // 3. 家庭 A 读取自己的图片与全部数据依然完整无损
+  const imgFromA = await handleApiRequest({
+    request: new Request(`https://menu.liingot.dpdns.org${dishA.image}`),
+    env: { FAMILY_MENU_KV: kv },
+  });
+  assert.equal(imgFromA.status, 200);
+  assert.match(imgFromA.headers.get('cache-control'), /private/);
+
+  const calA = await apiA({ path: `/api/calendar?month=${month}` });
+  assert.equal(Object.values(calA.data.days).flat().length, 1);
+
+  // 4. 家庭 B 清空菜单与点菜，绝不影响家庭 A
+  await apiB({ path: '/api/selection', method: 'DELETE' });
+  const selA = await apiA({ path: '/api/selection?shopping=1' });
+  assert.equal(selA.data.selection.items.length, 1);
+  assert.equal(selA.data.shopping.people, 4);
 });

@@ -3,7 +3,9 @@ import { ref, computed, watch, nextTick, onMounted, onUnmounted } from 'vue';
 import {
   ArrowUpToLine,
   CalendarDays,
+  Copy,
   Dices,
+  KeyRound,
   Loader2,
   Plus,
   Refrigerator,
@@ -12,9 +14,10 @@ import {
   ShoppingBasket,
   Sparkles,
   UtensilsCrossed,
+  X,
 } from 'lucide-vue-next';
 import { CUISINE_LIST, CUSTOM_CUISINE } from '../shared/cuisines.js';
-import { api } from './api/client.js';
+import { api, setSpaceId, setUnauthorizedHandler } from './api/client.js';
 import RecipeGuideModal from './components/RecipeGuideModal.vue';
 import TodayMenuDrawer from './components/TodayMenuDrawer.vue';
 import DishCard from './components/DishCard.vue';
@@ -22,11 +25,14 @@ import MealPicker from './components/MealPicker.vue';
 import KitchenDrawer from './components/KitchenDrawer.vue';
 import AddDishModal from './components/AddDishModal.vue';
 import SearchHistory from './components/SearchHistory.vue';
+import SpaceGate from './components/SpaceGate.vue';
 
 const PAGE_SIZE = 12;
 const DEVICE_ID_KEY = 'fm_device_id';
 const ORDERER_NAME_KEY = 'fm_orderer_name';
 const SEARCH_HISTORY_KEY = 'fm_search_history';
+const SPACE_ID_KEY = 'fm_space_id';
+const PASSCODE_KEY = 'fm_family_passcode';
 const HISTORY_LIMIT = 30;
 // 一次浏览共用同一个顺序，换推荐、切分类和翻页都不重新洗牌。
 let homeSeed = 1 + Math.floor(Math.random() * 0xffffffff);
@@ -51,8 +57,30 @@ function readSavedOrdererName() {
   }
 }
 
+function readSavedSpaceId() {
+  try {
+    const val = (localStorage.getItem(SPACE_ID_KEY) || '').trim();
+    return /^[0-9a-f]{24}$/.test(val) ? val : '';
+  } catch {
+    return '';
+  }
+}
+
+function readSavedPasscode() {
+  try {
+    return (localStorage.getItem(PASSCODE_KEY) || '').trim().slice(0, 24);
+  } catch {
+    return '';
+  }
+}
+
 const myDeviceId = getOrCreateDeviceId();
 const myOrdererName = ref(readSavedOrdererName());
+const spaceId = ref(readSavedSpaceId());
+const familyPasscode = ref(readSavedPasscode());
+const spaceReady = ref(false);
+const showWelcomeBanner = ref(false);
+setSpaceId(spaceId.value);
 
 const cuisineTabs = ref(['全部', CUSTOM_CUISINE, ...CUISINE_LIST].map((name) => ({ name, count: 0 })));
 const dishes = ref([]);
@@ -67,14 +95,23 @@ const activeCuisine = ref('全部');
 const searchOpen = ref(false);
 const keyword = ref('');
 const searchHistory = ref([]);
-try {
-  const saved = JSON.parse(localStorage.getItem(SEARCH_HISTORY_KEY));
-  if (Array.isArray(saved)) {
-    const terms = saved.filter((term) => typeof term === 'string' && term.trim()).map((term) => term.trim());
-    searchHistory.value = [...new Set(terms)].slice(0, HISTORY_LIMIT);
+
+function historyStorageKey(sid = spaceId.value) {
+  return sid ? `${SEARCH_HISTORY_KEY}:${sid}` : SEARCH_HISTORY_KEY;
+}
+
+function loadSearchHistory(sid = spaceId.value) {
+  searchHistory.value = [];
+  if (!sid) return;
+  try {
+    const saved = JSON.parse(localStorage.getItem(historyStorageKey(sid)));
+    if (Array.isArray(saved)) {
+      const terms = saved.filter((term) => typeof term === 'string' && term.trim()).map((term) => term.trim());
+      searchHistory.value = [...new Set(terms)].slice(0, HISTORY_LIMIT);
+    }
+  } catch {
+    // 本地存储不可用或数据损坏时，仍可在本次浏览中使用历史。
   }
-} catch {
-  // 本地存储不可用或数据损坏时，仍可在本次浏览中使用历史。
 }
 
 // 分页状态
@@ -232,10 +269,145 @@ function rememberSearch(value) {
   if (!term || term === searchHistory.value[0]) return;
   searchHistory.value = [term, ...searchHistory.value.filter((item) => item !== term)].slice(0, HISTORY_LIMIT);
   try {
-    localStorage.setItem(SEARCH_HISTORY_KEY, JSON.stringify(searchHistory.value));
+    localStorage.setItem(historyStorageKey(), JSON.stringify(searchHistory.value));
   } catch {
     // 仅保留在当前页面。
   }
+}
+
+async function copyFamilyPasscode() {
+  const text = familyPasscode.value;
+  if (!text) {
+    showToast('当前设备未保存口令原文，可点击「切换厨房」重新输入');
+    return;
+  }
+  try {
+    await navigator.clipboard.writeText(text);
+    showToast('家庭口令已复制，发给家人即可同步点菜');
+    return;
+  } catch {
+    // 回退到临时只读 textarea 复制，兼容移动 WebView
+  }
+  try {
+    const el = document.createElement('textarea');
+    el.value = text;
+    el.setAttribute('readonly', '');
+    el.style.position = 'fixed';
+    el.style.opacity = '0';
+    document.body.appendChild(el);
+    el.select();
+    document.execCommand('copy');
+    document.body.removeChild(el);
+    showToast('家庭口令已复制，发给家人即可同步点菜');
+  } catch {
+    showToast(`家庭口令：${text}`);
+  }
+}
+
+function startPolling() {
+  stopPolling();
+  pollTimer = setInterval(() => {
+    if (spaceReady.value && document.visibilityState === 'visible' && !shoppingSyncSeq) {
+      syncSelection({ silent: true });
+    }
+  }, 3000);
+}
+
+function stopPolling() {
+  if (pollTimer) {
+    clearInterval(pollTimer);
+    pollTimer = null;
+  }
+}
+
+async function enterSpace({ spaceId: nextId, passcode, isNew = false }) {
+  spaceId.value = nextId;
+  familyPasscode.value = passcode;
+  setSpaceId(nextId);
+  try {
+    localStorage.setItem(SPACE_ID_KEY, nextId);
+    localStorage.setItem(PASSCODE_KEY, passcode);
+  } catch {
+    // 隐私模式仅保留在本次会话
+  }
+
+  detailCache.clear();
+  selectedItems.value = [];
+  dishes.value = [];
+  recommendations.value = [];
+  extraCount.value = 0;
+  menuUpdatedAt.value = null;
+  activeCuisine.value = '全部';
+  searchOpen.value = false;
+  keyword.value = '';
+  lastSearchTerm = '';
+  page.value = 1;
+  total.value = 0;
+  hasMore.value = true;
+  listError.value = '';
+  recommendationBatch = 0;
+  selectionHydrated = false;
+  showWelcomeBanner.value = Boolean(isNew);
+  loadSearchHistory(nextId);
+  spaceReady.value = true;
+  scrollPageToTop();
+
+  startPolling();
+  await Promise.all([
+    fetchRecipesPage({ targetPage: 1, append: false }),
+    syncSelection({ silent: true, notifyIncoming: false }),
+  ]);
+  showToast(isNew ? '专属厨房已建好，点菜实时同步' : '已进入家庭厨房');
+}
+
+function leaveSpace({ expired = false } = {}) {
+  stopPolling();
+  if (searchDebounce) {
+    clearTimeout(searchDebounce);
+    searchDebounce = null;
+  }
+  // 递增所有请求序号，丢弃切换前仍在途的旧空间响应
+  listFetchSeq++;
+  detailFetchSeq++;
+  selectionSyncSeq++;
+  recommendationSeq++;
+  shoppingSyncSeq = 0;
+
+  setSpaceId('');
+  spaceId.value = '';
+  familyPasscode.value = '';
+  spaceReady.value = false;
+  showWelcomeBanner.value = false;
+  try {
+    localStorage.removeItem(SPACE_ID_KEY);
+    localStorage.removeItem(PASSCODE_KEY);
+  } catch {
+    // 忽略本地存储限制
+  }
+
+  detailCache.clear();
+  dishes.value = [];
+  selectedItems.value = [];
+  recommendations.value = [];
+  extraCount.value = 0;
+  menuUpdatedAt.value = null;
+  activeGuideDish.value = null;
+  drawerOpen.value = false;
+  shoppingOpen.value = false;
+  shopping.value = null;
+  shoppingError.value = '';
+  addDishOpen.value = false;
+  mealOpen.value = false;
+  kitchenTab.value = '';
+  calendarDate.value = '';
+  searchOpen.value = false;
+  keyword.value = '';
+  lastSearchTerm = '';
+  searchHistory.value = [];
+  activeCuisine.value = '全部';
+  selectionHydrated = false;
+
+  showToast(expired ? '家庭口令已失效，请重新输入' : '已退出当前厨房，可输入新口令');
 }
 
 function selectHistory(term) {
@@ -354,6 +526,7 @@ function loadNextPage() {
 }
 
 watch(keyword, (value, previous, onCleanup) => {
+  if (!spaceReady.value) return;
   // 即时搜索时稍后再记，避免把连续输入的每个字都存为一条历史。
   if (value.trim()) {
     const timer = setTimeout(() => rememberSearch(value), 1000);
@@ -808,6 +981,7 @@ async function handleDeleteCustomDish(dish) {
 }
 
 function handleVisibilityChange() {
+  if (!spaceReady.value) return;
   if (document.visibilityState === 'visible') {
     syncSelection({ silent: true });
     if (
@@ -842,6 +1016,7 @@ watch(loadMoreSentinel, (el) => {
 });
 
 function handleWindowFocus() {
+  if (!spaceReady.value) return;
   syncSelection({ silent: true });
 }
 
@@ -888,33 +1063,60 @@ onMounted(async () => {
   updateBackToTop();
   window.addEventListener('scroll', updateBackToTop, { passive: true });
   window.addEventListener('resize', updateBackToTop);
+  document.addEventListener('visibilitychange', handleVisibilityChange);
+  window.addEventListener('focus', handleWindowFocus);
+  setUnauthorizedHandler(() => {
+    if (spaceReady.value) {
+      leaveSpace({ expired: true });
+    }
+  });
+
   splashFallbackTimer = setTimeout(() => {
     dismissAppSplash({ immediate: true });
   }, 3200);
 
   try {
-    await Promise.all([
-      fetchRecipesPage({ targetPage: 1, append: false }),
-      syncSelection({ silent: true, notifyIncoming: false }),
-    ]);
+    if (spaceId.value) {
+      let valid = false;
+      try {
+        const res = await api.verifySpace();
+        valid = Boolean(res?.valid);
+      } catch {
+        // 网络抖动时仍允许进入并由列表错误兜底重试
+        valid = true;
+      }
+
+      if (valid) {
+        loadSearchHistory(spaceId.value);
+        spaceReady.value = true;
+        await Promise.all([
+          fetchRecipesPage({ targetPage: 1, append: false }),
+          syncSelection({ silent: true, notifyIncoming: false }),
+        ]);
+        startPolling();
+      } else {
+        setSpaceId('');
+        spaceId.value = '';
+        familyPasscode.value = '';
+        try {
+          localStorage.removeItem(SPACE_ID_KEY);
+          localStorage.removeItem(PASSCODE_KEY);
+        } catch {
+          // 忽略存储限制
+        }
+      }
+    }
   } finally {
     dismissAppSplash();
   }
-
-  pollTimer = setInterval(() => {
-    if (document.visibilityState === 'visible' && !shoppingSyncSeq) {
-      syncSelection({ silent: true });
-    }
-  }, 3000);
-  document.addEventListener('visibilitychange', handleVisibilityChange);
-  window.addEventListener('focus', handleWindowFocus);
 });
 
 onUnmounted(() => {
+  setUnauthorizedHandler(null);
   window.removeEventListener('scroll', updateBackToTop);
   window.removeEventListener('resize', updateBackToTop);
   if (observer) observer.disconnect();
-  if (pollTimer) clearInterval(pollTimer);
+  stopPolling();
   if (toastTimer) clearTimeout(toastTimer);
   if (searchDebounce) clearTimeout(searchDebounce);
   if (splashDismissTimer) clearTimeout(splashDismissTimer);
@@ -926,23 +1128,31 @@ onUnmounted(() => {
 </script>
 
 <template>
+  <SpaceGate v-if="!spaceReady" @entered="enterSpace" />
+
   <div
-    class="min-h-[100dvh] bg-cream-200/45 flex justify-center"
+    v-else
+    class="min-h-[100dvh] bg-surface-200/70 flex justify-center"
     @touchstart.passive="onTouchStart"
     @touchmove.passive="onTouchMove"
     @touchend="onTouchEnd"
   >
     <div
-      class="w-full max-w-md min-h-[100dvh] bg-cream-100 flex flex-col sm:shadow-soft sm:border-x sm:border-cream-300/50 relative"
+      class="w-full max-w-md min-h-[100dvh] bg-surface-100 flex flex-col sm:shadow-soft sm:border-x sm:border-black/[0.06] relative"
     >
-      <!-- 顶部吸顶区：标题 + 菜系胶囊 -->
-      <header class="sticky top-0 z-30 bg-cream-100/95 backdrop-blur-md border-b border-cream-200/80">
+      <!-- 顶部毛玻璃吸顶区：极简标题栏 + 菜系胶囊 -->
+      <header class="sticky top-0 z-30 bg-surface-100/80 backdrop-blur-xl border-b border-black/[0.05]">
         <div class="px-4 pt-3.5 pb-2.5 flex items-center justify-between gap-2">
-          <h1 v-show="!searchOpen" class="text-xl max-[359px]:text-lg font-extrabold tracking-tight text-ink-900">今天吃什么</h1>
+          <h1
+            v-show="!searchOpen"
+            class="text-[22px] max-[359px]:text-[19px] font-extrabold tracking-tight text-ink-900"
+          >
+            今天吃什么
+          </h1>
 
           <div v-show="searchOpen" ref="searchBarRef" class="flex-1 flex items-center gap-2">
             <div class="relative flex-1">
-              <Search class="w-4 h-4 text-ink-500 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+              <Search class="w-4 h-4 text-ink-500 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
               <input
                 ref="searchInputRef"
                 v-model="keyword"
@@ -951,45 +1161,48 @@ onUnmounted(() => {
                 enterkeyhint="search"
                 aria-label="搜索菜名、别名、食材或菜系"
                 placeholder="搜菜名、别名、食材或菜系"
-                class="w-full h-10 pl-9 pr-3 rounded-2xl bg-white border border-cream-300 text-sm text-ink-900 focus:outline-none focus:border-warm-500"
+                class="w-full h-10 pl-10 pr-9 rounded-full bg-white shadow-card text-sm text-ink-900 placeholder:text-ink-500 focus:outline-none focus:ring-2 focus:ring-tomato-500/30"
                 @keydown.enter="!$event.isComposing && searchInputRef?.blur()"
                 @blur="rememberSearch(keyword)"
                 @keydown.esc="closeSearch"
               />
+              <button
+                v-if="keyword"
+                type="button"
+                aria-label="清空搜索词"
+                class="w-7 h-7 rounded-full text-ink-500 hover:bg-surface-100 flex items-center justify-center absolute right-1.5 top-1/2 -translate-y-1/2"
+                @mousedown.prevent
+                @click="keyword = ''; searchInputRef?.focus()"
+              >
+                <X class="w-3.5 h-3.5" aria-hidden="true" />
+              </button>
             </div>
             <button
               type="button"
-              class="px-2.5 h-10 text-xs font-medium text-ink-700 shrink-0"
+              class="px-2 h-10 text-sm font-semibold text-ink-700 hover:text-ink-900 shrink-0"
               @click="closeSearch"
             >
               取消
             </button>
           </div>
 
-          <div v-show="!searchOpen" class="flex items-center gap-1.5 shrink-0">
+          <div v-show="!searchOpen" class="flex items-center gap-2 shrink-0">
             <button
               type="button"
-              class="h-10 px-3 rounded-full bg-warm-600 text-white text-[13px] font-bold inline-flex items-center gap-1 shadow-sm active:scale-95 transition"
-              @click="mealError = ''; mealOpen = true"
-            >
-              <Dices class="w-4 h-4" aria-hidden="true" />帮我选
-            </button>
-            <button
-              type="button"
-              class="h-10 w-10 min-[360px]:w-auto min-[360px]:px-2.5 rounded-full bg-white border border-cream-200 text-ink-900 text-xs font-bold inline-flex items-center justify-center gap-1 active:scale-95 transition"
+              class="h-10 w-10 min-[360px]:w-auto min-[360px]:px-3.5 rounded-full bg-white shadow-card text-ink-900 text-[13px] font-bold inline-flex items-center justify-center gap-1 active:scale-95 transition"
               aria-label="自己添加一道菜"
               @click="addDishOpen = true"
             >
-              <Plus class="w-4 h-4" :stroke-width="2.6" />
+              <Plus class="w-4 h-4 text-tomato-600" :stroke-width="2.6" aria-hidden="true" />
               <span class="max-[359px]:hidden">加菜</span>
             </button>
             <button
               type="button"
-              class="w-10 h-10 rounded-full bg-white border border-cream-200 text-ink-900 flex items-center justify-center shrink-0 shadow-sm active:scale-95 transition"
+              class="w-10 h-10 rounded-full bg-white shadow-card text-ink-900 flex items-center justify-center shrink-0 active:scale-95 transition"
               aria-label="搜索菜品"
               @click="openSearch"
             >
-              <Search class="w-4 h-4" />
+              <Search class="w-[18px] h-[18px]" aria-hidden="true" />
             </button>
           </div>
         </div>
@@ -1002,11 +1215,11 @@ onUnmounted(() => {
             :ref="(el) => { if (el) tabButtonRefs[tab.name] = el; }"
             type="button"
             :aria-pressed="activeCuisine === tab.name"
-            class="px-3.5 py-1.5 rounded-full text-[13px] font-semibold shrink-0 transition-all"
+            class="px-3.5 py-1.5 rounded-full text-[13px] font-semibold shrink-0 transition-all active:scale-95"
             :class="
               activeCuisine === tab.name
                 ? 'bg-ink-900 text-white shadow-sm'
-                : 'bg-white text-ink-700 border border-cream-200 hover:border-cream-300'
+                : 'bg-white text-ink-700 shadow-card hover:text-ink-900'
             "
             @click="selectCuisine(tab.name)"
           >
@@ -1021,34 +1234,112 @@ onUnmounted(() => {
         class="flex items-center justify-center gap-1.5 text-xs text-ink-500 overflow-hidden transition-all"
         :style="{ height: refreshing ? '36px' : `${Math.min(44, pullDistance)}px` }"
       >
-        <RefreshCw class="w-3.5 h-3.5 text-warm-500" :class="refreshing ? 'animate-spin' : ''" />
+        <RefreshCw class="w-3.5 h-3.5 text-tomato-500" :class="refreshing ? 'animate-spin' : ''" />
         <span>
           {{ refreshing ? '正在刷新菜谱...' : pullDistance >= 56 ? '松开即可刷新' : '下拉刷新最新菜谱' }}
         </span>
       </div>
 
-      <!-- 主体：双列美食实拍图画廊 + 分页加载 -->
+      <!-- 主体：常驻快捷入口 + 横滑推荐 + 沉浸式双列美食画廊 -->
       <main
         class="flex-1 px-4 pt-3.5"
         :class="showBar ? 'pb-28' : 'pb-10'"
       >
+        <!-- 新建厨房一次性迎新复制条（0道菜时也能直接复制口令给家人） -->
+        <div
+          v-if="showWelcomeBanner && !searchOpen"
+          class="mb-3.5 rounded-2xl bg-tomato-50 ring-1 ring-tomato-500/20 px-3.5 py-2.5 flex items-center gap-2.5"
+        >
+          <KeyRound class="w-4 h-4 text-tomato-600 shrink-0" aria-hidden="true" />
+          <p class="flex-1 min-w-0 text-xs text-ink-900 leading-snug">
+            专属厨房已建好，把口令发给家人即可一起点菜
+          </p>
+          <button
+            type="button"
+            class="h-8 px-2.5 rounded-full bg-tomato-500 hover:bg-tomato-600 text-white text-xs font-bold shrink-0 inline-flex items-center gap-1 active:scale-95 transition"
+            @click="copyFamilyPasscode"
+          >
+            <Copy class="w-3 h-3" aria-hidden="true" />复制口令
+          </button>
+          <button
+            type="button"
+            aria-label="关闭迎新提示"
+            class="w-7 h-7 rounded-full text-ink-500 hover:bg-black/5 flex items-center justify-center shrink-0"
+            @click="showWelcomeBanner = false"
+          >
+            <X class="w-3.5 h-3.5" aria-hidden="true" />
+          </button>
+        </div>
+
+        <!-- 常驻三联快捷入口条（切菜系不消失，搜索态让位给历史与结果） -->
+        <section
+          v-if="!searchOpen"
+          aria-label="快捷工具"
+          class="grid grid-cols-3 gap-2 mb-4"
+        >
+          <button
+            type="button"
+            aria-label="帮我选"
+            aria-haspopup="dialog"
+            class="flex items-center gap-2 px-2.5 py-2.5 max-[380px]:flex-col max-[380px]:justify-center max-[380px]:text-center max-[380px]:gap-1 max-[380px]:px-1.5 max-[380px]:py-2 rounded-2xl bg-white shadow-card text-left active:scale-[0.97] transition"
+            @click="mealError = ''; mealOpen = true"
+          >
+            <span class="w-8 h-8 rounded-xl bg-tomato-50 text-tomato-600 flex items-center justify-center shrink-0">
+              <Dices class="w-4 h-4" aria-hidden="true" />
+            </span>
+            <span class="min-w-0">
+              <span class="block text-[13px] max-[380px]:text-xs font-bold text-ink-900 leading-tight truncate">帮我选</span>
+              <span class="block text-[10px] text-ink-500 leading-tight mt-0.5 truncate max-[380px]:hidden">随机搭一桌</span>
+            </span>
+          </button>
+          <button
+            type="button"
+            aria-label="冰箱食材"
+            aria-haspopup="dialog"
+            class="flex items-center gap-2 px-2.5 py-2.5 max-[380px]:flex-col max-[380px]:justify-center max-[380px]:text-center max-[380px]:gap-1 max-[380px]:px-1.5 max-[380px]:py-2 rounded-2xl bg-white shadow-card text-left active:scale-[0.97] transition"
+            @click="switchKitchen('fridge')"
+          >
+            <span class="w-8 h-8 rounded-xl bg-fresh-50 text-fresh-600 flex items-center justify-center shrink-0">
+              <Refrigerator class="w-4 h-4" aria-hidden="true" />
+            </span>
+            <span class="min-w-0">
+              <span class="block text-[13px] max-[380px]:text-xs font-bold text-ink-900 leading-tight truncate">翻冰箱</span>
+              <span class="block text-[10px] text-ink-500 leading-tight mt-0.5 truncate max-[380px]:hidden">现有食材做</span>
+            </span>
+          </button>
+          <button
+            type="button"
+            aria-label="吃饭日历"
+            aria-haspopup="dialog"
+            class="flex items-center gap-2 px-2.5 py-2.5 max-[380px]:flex-col max-[380px]:justify-center max-[380px]:text-center max-[380px]:gap-1 max-[380px]:px-1.5 max-[380px]:py-2 rounded-2xl bg-white shadow-card text-left active:scale-[0.97] transition"
+            @click="switchKitchen('calendar')"
+          >
+            <span class="w-8 h-8 rounded-xl bg-amber-50 text-amber-600 flex items-center justify-center shrink-0">
+              <CalendarDays class="w-4 h-4" aria-hidden="true" />
+            </span>
+            <span class="min-w-0">
+              <span class="block text-[13px] max-[380px]:text-xs font-bold text-ink-900 leading-tight truncate">吃饭日历</span>
+              <span class="block text-[10px] text-ink-500 leading-tight mt-0.5 truncate max-[380px]:hidden">回味吃过的</span>
+            </span>
+          </button>
+        </section>
+
         <SearchHistory
           v-if="searchOpen && !keyword.trim() && searchHistory.length"
           :terms="searchHistory"
           @select="selectHistory"
         />
 
-        <!-- 首屏加载骨架屏 -->
+        <!-- 首屏加载骨架屏（与沉浸式卡片 4:3 严格对齐） -->
         <div v-if="loadingInitial" class="grid grid-cols-2 gap-3">
           <div
             v-for="n in 6"
             :key="n"
-            class="bg-white rounded-2xl overflow-hidden border border-cream-200 animate-pulse"
+            class="aspect-[4/3] rounded-[20px] bg-surface-200 animate-pulse overflow-hidden relative"
           >
-            <div class="aspect-[4/3] bg-cream-200" />
-            <div class="p-3 space-y-2">
-              <div class="h-4 bg-cream-200 rounded w-2/3" />
-              <div class="h-3 bg-cream-100 rounded w-full" />
+            <div class="absolute inset-x-3 bottom-3 space-y-1.5">
+              <div class="h-4 bg-white/60 rounded-full w-2/3" />
+              <div class="h-3 bg-white/40 rounded-full w-1/2" />
             </div>
           </div>
         </div>
@@ -1061,7 +1352,7 @@ onUnmounted(() => {
           <p class="text-sm text-ink-700">{{ listError }}</p>
           <button
             type="button"
-            class="px-5 py-2.5 rounded-2xl bg-warm-500 text-white text-xs font-semibold"
+            class="px-5 py-2.5 rounded-full bg-tomato-500 hover:bg-tomato-600 text-white text-xs font-bold shadow-sm active:scale-95 transition"
             @click="fetchRecipesPage({ targetPage: 1, append: false })"
           >
             重新加载菜谱
@@ -1073,7 +1364,7 @@ onUnmounted(() => {
           v-else-if="dishes.length === 0"
           class="py-16 px-4 text-center space-y-3"
         >
-          <p class="text-sm font-medium text-ink-700">
+          <p class="text-sm font-semibold text-ink-900">
             {{
               keyword.trim()
                 ? `没搜到「${keyword.trim()}」`
@@ -1085,7 +1376,7 @@ onUnmounted(() => {
           <button
             v-if="keyword.trim() && activeCuisine !== '全部'"
             type="button"
-            class="px-4 py-2.5 rounded-2xl bg-warm-500/10 text-sm font-semibold text-warm-700"
+            class="px-4 py-2.5 rounded-full bg-tomato-50 text-sm font-semibold text-tomato-600"
             @click="selectCuisine('全部')"
           >
             在全部分类中搜索
@@ -1094,7 +1385,7 @@ onUnmounted(() => {
           <div class="flex flex-wrap items-center justify-center gap-2 pt-1">
             <button
               type="button"
-              class="px-4 py-2.5 rounded-2xl bg-warm-500 hover:bg-warm-600 text-white text-xs font-bold inline-flex items-center gap-1 shadow-sm"
+              class="px-4 py-2.5 rounded-full bg-tomato-500 hover:bg-tomato-600 text-white text-xs font-bold inline-flex items-center gap-1 shadow-sm active:scale-95 transition"
               @click="addDishOpen = true"
             >
               <Plus class="w-3.5 h-3.5" :stroke-width="2.6" />
@@ -1102,7 +1393,7 @@ onUnmounted(() => {
             </button>
             <button
               type="button"
-              class="px-4 py-2.5 rounded-2xl bg-white border border-cream-300 text-xs font-medium text-ink-700"
+              class="px-4 py-2.5 rounded-full bg-white shadow-card text-xs font-semibold text-ink-700"
               @click="
                 keyword = '';
                 selectCuisine('全部');
@@ -1113,44 +1404,39 @@ onUnmounted(() => {
           </div>
         </div>
 
-        <!-- 精致双列美食大图卡片网格 -->
+        <!-- 横滑精选今日推荐 + 双列沉浸式菜品画廊 -->
         <template v-else>
+          <!-- 今日推荐：独立纯白精选合集大卡 + 2×2 左图右文横条（与下方沉浸式全图画廊形成鲜明层次区分） -->
           <section
             v-if="activeCuisine === '全部' && !searchOpen && recommendations.length"
             aria-labelledby="daily-title"
-            class="mb-4 pb-4 border-b border-cream-300/70"
+            class="mb-5 rounded-[24px] bg-white shadow-card p-3.5 ring-1 ring-black/[0.04]"
           >
-            <div class="flex items-center justify-between -mt-2 mb-1">
-              <h2 id="daily-title" class="flex items-center gap-1.5 text-[15px] font-bold text-ink-900 mr-auto">
-                <Sparkles aria-hidden="true" class="w-4 h-4 text-warm-600" />
-                今日推荐
-              </h2>
-              <button
-                type="button" aria-label="冰箱食材" aria-haspopup="dialog"
-                class="flex items-center gap-1 h-11 px-2 text-[13px] font-semibold text-herb-600 rounded-xl"
-                @click="switchKitchen('fridge')"
-              >
-                <Refrigerator class="h-4 w-4" aria-hidden="true" />冰箱
-              </button>
-              <button
-                type="button" aria-label="吃饭日历" aria-haspopup="dialog"
-                class="flex items-center gap-1 h-11 px-2 text-[13px] font-semibold text-ink-700 rounded-xl"
-                @click="switchKitchen('calendar')"
-              >
-                <CalendarDays class="h-4 w-4" aria-hidden="true" />日历
-              </button>
-              <span class="h-3.5 mx-1 border-l border-cream-300" aria-hidden="true"></span>
+            <div class="flex items-center justify-between mb-3">
+              <div class="flex items-center gap-2">
+                <span class="w-6 h-6 rounded-lg bg-tomato-50 text-tomato-500 flex items-center justify-center shrink-0">
+                  <Sparkles aria-hidden="true" class="w-3.5 h-3.5" />
+                </span>
+                <h2 id="daily-title" class="text-[15px] font-extrabold tracking-tight text-ink-900">
+                  今日推荐
+                </h2>
+                <span class="text-[11px] font-medium text-ink-500 max-[359px]:hidden">每日精选 4 道</span>
+              </div>
               <button
                 type="button"
                 :disabled="changingBatch || refreshing"
-                class="flex items-center gap-1.5 h-10 px-2 -mr-2 text-xs font-semibold text-warm-700 rounded-xl disabled:opacity-60"
+                class="flex items-center gap-1 h-7 px-2.5 rounded-full bg-surface-100 hover:bg-surface-200 text-xs font-semibold text-tomato-600 active:scale-95 transition disabled:opacity-60"
                 @click="changeRecommendations"
               >
-                <RefreshCw aria-hidden="true" class="w-3.5 h-3.5" :class="{ 'animate-spin': changingBatch }" />
-                {{ changingBatch ? '正在换菜' : '换一批' }}
+                <RefreshCw aria-hidden="true" class="w-3 h-3" :class="{ 'animate-spin': changingBatch }" />
+                {{ changingBatch ? '换菜中' : '换一批' }}
               </button>
             </div>
-            <div class="grid grid-cols-4 gap-2" aria-live="polite" :aria-busy="changingBatch">
+            <div
+              class="grid grid-cols-2 gap-2"
+              aria-live="polite"
+              :aria-busy="changingBatch"
+            >
               <DishCard
                 v-for="dish in recommendations"
                 :key="dish.id"
@@ -1164,6 +1450,14 @@ onUnmounted(() => {
               />
             </div>
           </section>
+
+          <div
+            v-if="activeCuisine === '全部' && !searchOpen && recommendations.length"
+            class="flex items-center justify-between mb-2.5"
+          >
+            <h2 class="text-[16px] font-extrabold tracking-tight text-ink-900">全部美味</h2>
+            <span v-if="total" class="text-xs font-medium text-ink-500">共 {{ total }} 道</span>
+          </div>
 
           <div class="grid grid-cols-2 gap-3">
             <DishCard
@@ -1179,19 +1473,19 @@ onUnmounted(() => {
           </div>
 
           <!-- 触底分页哨兵与状态栏 -->
-          <div ref="loadMoreSentinel" class="pt-5 pb-3 flex flex-col items-center justify-center gap-2">
+          <div ref="loadMoreSentinel" class="pt-6 pb-3 flex flex-col items-center justify-center gap-2">
             <div
               v-if="loadingMore"
               class="inline-flex items-center gap-1.5 text-xs text-ink-500"
             >
-              <Loader2 class="w-4 h-4 animate-spin text-warm-500" />
+              <Loader2 class="w-4 h-4 animate-spin text-tomato-500" />
               <span>正在加载更多菜品...</span>
             </div>
 
             <button
               v-else-if="listError"
               type="button"
-              class="px-4 py-2 rounded-full bg-white border border-cream-300 text-xs font-medium text-warm-600"
+              class="px-4 py-2 rounded-full bg-white shadow-card text-xs font-semibold text-tomato-600"
               @click="loadNextPage"
             >
               加载失败，点此重试
@@ -1200,7 +1494,7 @@ onUnmounted(() => {
             <button
               v-else-if="hasMore"
               type="button"
-              class="px-5 py-2 rounded-full bg-white border border-cream-200 text-xs font-medium text-ink-700 hover:border-warm-500 transition"
+              class="px-5 py-2 rounded-full bg-white shadow-card text-xs font-semibold text-ink-700 hover:text-ink-900 transition"
               @click="loadNextPage"
             >
               加载更多（已显示 {{ dishes.length }} / {{ total }} 道）
@@ -1213,7 +1507,7 @@ onUnmounted(() => {
             <button
               v-if="keyword.trim()"
               type="button"
-              class="mt-1 px-4 py-1.5 rounded-full bg-warm-500/10 text-warm-700 text-xs font-semibold inline-flex items-center gap-1"
+              class="mt-1 px-4 py-1.5 rounded-full bg-tomato-50 text-tomato-600 text-xs font-semibold inline-flex items-center gap-1"
               @click="addDishOpen = true"
             >
               <Plus class="w-3.5 h-3.5" />
@@ -1226,46 +1520,58 @@ onUnmounted(() => {
       <div
         v-if="showBackToTop && !drawerOpen && !activeGuideDish && !addDishOpen && !mealOpen && !kitchenTab"
         class="fixed left-1/2 -translate-x-1/2 w-full max-w-md px-4 flex justify-end pointer-events-none z-40"
-        :class="showBar ? 'bottom-[calc(5.5rem+env(safe-area-inset-bottom))]' : 'bottom-[calc(1rem+env(safe-area-inset-bottom))]'"
+        :class="showBar ? 'bottom-[calc(5.75rem+env(safe-area-inset-bottom))]' : 'bottom-[calc(1rem+env(safe-area-inset-bottom))]'"
       >
         <button
           type="button"
           aria-label="返回顶部"
           title="返回顶部"
-          class="pointer-events-auto w-11 h-11 rounded-full bg-white text-ink-900 border border-cream-300 shadow-bar flex items-center justify-center active:scale-95 focus-visible:outline-warm-600"
+          class="pointer-events-auto w-11 h-11 rounded-full bg-white/90 backdrop-blur-md text-ink-900 shadow-card-lg ring-1 ring-black/[0.06] flex items-center justify-center active:scale-95 transition focus-visible:outline-tomato-600"
           @click="backToTop"
         >
           <ArrowUpToLine class="w-5 h-5" aria-hidden="true" />
         </button>
       </div>
 
-      <!-- 底部悬浮「今天要做的菜」胶囊条 -->
+      <!-- 底部毛玻璃灵动悬浮岛 -->
       <Transition
-        enter-active-class="transition duration-200 ease-out"
-        enter-from-class="opacity-0 translate-y-4"
-        enter-to-class="opacity-100 translate-y-0"
+        enter-active-class="transition duration-250 ease-out"
+        enter-from-class="opacity-0 translate-y-4 scale-95"
+        enter-to-class="opacity-100 translate-y-0 scale-100"
         leave-active-class="transition duration-150 ease-in"
-        leave-from-class="opacity-100 translate-y-0"
-        leave-to-class="opacity-0 translate-y-4"
+        leave-from-class="opacity-100 translate-y-0 scale-100"
+        leave-to-class="opacity-0 translate-y-4 scale-95"
       >
         <div
           v-if="showBar"
           class="fixed bottom-0 left-1/2 -translate-x-1/2 w-full max-w-md px-4 safe-bottom z-40 pointer-events-none"
         >
-          <div class="h-16 p-2 pl-4 rounded-full bg-ink-900/95 backdrop-blur-md text-white shadow-bar flex items-center gap-2 pointer-events-auto">
-            <button type="button" class="flex-1 min-w-0 flex items-center gap-2 h-12 text-sm font-bold" @click="openDrawer()">
-              <span v-if="selectedItems.length" class="flex -space-x-3 max-[359px]:hidden">
-                <template v-for="item in selectedItems.slice(0, 2)" :key="item.dishId">
+          <div class="h-[62px] p-2 pl-3.5 rounded-full bg-ink-900/90 backdrop-blur-xl text-white ring-1 ring-white/15 shadow-island flex items-center gap-2 pointer-events-auto">
+            <button type="button" class="flex-1 min-w-0 flex items-center gap-2.5 h-12 text-sm font-bold" @click="openDrawer()">
+              <span v-if="selectedItems.length" class="flex -space-x-2.5 max-[359px]:hidden shrink-0">
+                <template v-for="item in selectedItems.slice(0, 3)" :key="item.dishId">
                   <img v-if="item.image" :src="item.image" alt="" class="w-8 h-8 rounded-full object-cover ring-2 ring-ink-900" />
-                  <UtensilsCrossed v-else class="w-8 h-8 p-1.5 rounded-full bg-ink-700 ring-2 ring-ink-900" />
+                  <UtensilsCrossed v-else class="w-8 h-8 p-1.5 rounded-full bg-white/15 ring-2 ring-ink-900" />
                 </template>
               </span>
-              <span class="truncate">已选 {{ selectedItems.length }} 道</span>
+              <span class="truncate flex items-center gap-1">
+                <span>已选</span>
+                <span :key="selectedItems.length" class="inline-block tabular-nums animate-badge-pop text-tomato-100">{{ selectedItems.length }}</span>
+                <span>道</span>
+              </span>
             </button>
-            <button type="button" class="flex items-center justify-center gap-1.5 h-12 px-2 text-sm font-semibold" @click="openDrawer(true)">
+            <button
+              type="button"
+              class="flex items-center justify-center gap-1.5 h-11 px-3 rounded-full text-white/90 hover:bg-white/10 text-sm font-semibold active:scale-95 transition shrink-0"
+              @click="openDrawer(true)"
+            >
               <ShoppingBasket class="w-[18px] h-[18px]" />买菜
             </button>
-            <button type="button" class="px-4 h-11 rounded-full bg-warm-600 text-white text-sm font-bold active:scale-95 transition" @click="openDrawer()">
+            <button
+              type="button"
+              class="px-4 h-11 rounded-full bg-tomato-500 hover:bg-tomato-600 text-white text-sm font-bold shadow-sm active:scale-95 transition shrink-0"
+              @click="openDrawer()"
+            >
               看菜单
             </button>
           </div>
@@ -1275,7 +1581,8 @@ onUnmounted(() => {
   </div>
 
   <KitchenDrawer
-    v-if="kitchenTab && !activeGuideDish"
+    v-if="spaceReady && kitchenTab && !activeGuideDish"
+    :space-id="spaceId"
     :tab="kitchenTab"
     :initial-date="calendarDate"
     :menu-updated-at="menuUpdatedAt"
@@ -1290,7 +1597,7 @@ onUnmounted(() => {
   />
 
   <MealPicker
-    v-if="mealOpen"
+    v-if="spaceReady && mealOpen"
     :selected-ids="selectionIds"
     :busy="mealBusy"
     :submit-error="mealError"
@@ -1327,10 +1634,13 @@ onUnmounted(() => {
 
   <!-- 今天要做的菜抽屉 -->
   <TodayMenuDrawer
-    :open="drawerOpen"
+    :open="spaceReady && drawerOpen"
+    :passcode="familyPasscode"
     :initial-shopping="initialShopping"
     :shopping-updating="shoppingUpdating"
     @update-shopping="handleUpdateShopping"
+    @copy-passcode="copyFamilyPasscode"
+    @leave-space="leaveSpace()"
     :items="selectedItems"
     :busy-id="busyDishId"
     :my-device-id="myDeviceId"
@@ -1366,12 +1676,12 @@ onUnmounted(() => {
       <div
         v-if="toastVisible"
         role="status"
-        class="fixed left-1/2 -translate-x-1/2 z-[80] w-max max-w-[90vw] px-4 min-h-11 rounded-3xl bg-ink-900/95 text-white text-sm font-medium shadow-bar flex items-center gap-3 pointer-events-none"
-        :class="drawerOpen || activeGuideDish || addDishOpen ? 'top-4' : showBar ? 'bottom-[calc(5.5rem+env(safe-area-inset-bottom))]' : 'bottom-8'"
+        class="fixed left-1/2 -translate-x-1/2 z-[80] w-max max-w-[90vw] px-4 min-h-11 rounded-full bg-ink-900/90 backdrop-blur-xl text-white ring-1 ring-white/10 text-sm font-medium shadow-island flex items-center gap-3 pointer-events-none"
+        :class="drawerOpen || activeGuideDish || addDishOpen ? 'top-4' : showBar ? 'bottom-[calc(5.75rem+env(safe-area-inset-bottom))]' : 'bottom-8'"
         :style="showBackToTop && !drawerOpen && !activeGuideDish && !addDishOpen ? { maxWidth: 'min(19rem, 100vw - 8rem)' } : null"
       >
         <span class="py-2 truncate">{{ toastText }}</span>
-        <button v-if="undo" type="button" :disabled="!!busyDishId" class="h-11 shrink-0 text-orange-200 font-bold pointer-events-auto" @click="undoRemoval">撤销</button>
+        <button v-if="undo" type="button" :disabled="!!busyDishId" class="h-11 shrink-0 text-tomato-100 font-bold pointer-events-auto" @click="undoRemoval">撤销</button>
       </div>
     </Transition>
   </Teleport>

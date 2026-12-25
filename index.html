@@ -7,7 +7,7 @@
       content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover"
     />
     <meta name="robots" content="noindex, nofollow" />
-    <meta name="theme-color" content="#D96B27" />
+    <meta name="theme-color" content="#F5F5F7" />
     <meta name="apple-mobile-web-app-capable" content="yes" />
     <meta name="apple-mobile-web-app-status-bar-style" content="default" />
     <meta name="apple-mobile-web-app-title" content="家里点菜" />
@@ -16,15 +16,15 @@
     <link
       rel="icon"
       type="image/svg+xml"
-      href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='18' fill='%23D96B27'/%3E%3Cpath d='M16 34h32c0 9.5-7.2 16-16 16s-16-6.5-16-16Z' fill='%23FAF7F2'/%3E%3Cpath d='M24 20c0-2.5 2-4 2-6M32 22c0-3 2-4.5 2-7M40 20c0-2.5 2-4 2-6' stroke='%23FAF7F2' stroke-width='3.2' stroke-linecap='round' fill='none'/%3E%3C/svg%3E"
+      href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='18' fill='%23F04E23'/%3E%3Cpath d='M16 34h32c0 9.5-7.2 16-16 16s-16-6.5-16-16Z' fill='%23FFFFFF'/%3E%3Cpath d='M24 20c0-2.5 2-4 2-6M32 22c0-3 2-4.5 2-7M40 20c0-2.5 2-4 2-6' stroke='%23FFFFFF' stroke-width='3.2' stroke-linecap='round' fill='none'/%3E%3C/svg%3E"
     />
     <title>家里点菜</title>
     <style>
       html,
       body {
         margin: 0;
-        background-color: #faf7f2;
-        color: #2b2118;
+        background-color: #f5f5f7;
+        color: #18181b;
       }
 
       #app-splash {
@@ -35,9 +35,9 @@
         flex-direction: column;
         align-items: center;
         justify-content: center;
-        background: radial-gradient(circle at 50% 38%, #fffdf9 0%, #faf7f2 62%, #f2ece1 100%);
-        font-family: -apple-system, BlinkMacSystemFont, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif;
-        transition: opacity 0.36s ease, transform 0.36s ease;
+        background: radial-gradient(circle at 50% 36%, #ffffff 0%, #f5f5f7 62%, #ebebf0 100%);
+        font-family: -apple-system, BlinkMacSystemFont, 'SF Pro Display', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif;
+        transition: opacity 0.34s ease, transform 0.34s ease;
         will-change: opacity, transform;
       }
 
@@ -60,7 +60,7 @@
         position: absolute;
         inset: 0;
         border-radius: 26px;
-        background: rgba(217, 107, 39, 0.16);
+        background: rgba(240, 78, 35, 0.14);
         animation: splash-pulse 1.8s ease-out infinite;
       }
 
@@ -73,8 +73,8 @@
         width: 76px;
         height: 76px;
         border-radius: 24px;
-        background: linear-gradient(145deg, #e57e36 0%, #d96b27 55%, #be581b 100%);
-        box-shadow: 0 14px 32px -10px rgba(190, 88, 27, 0.48);
+        background: linear-gradient(145deg, #ff6a3d 0%, #f04e23 55%, #d8431b 100%);
+        box-shadow: 0 16px 34px -10px rgba(240, 78, 35, 0.45);
         display: flex;
         align-items: center;
         justify-content: center;
@@ -99,14 +99,14 @@
         margin: 22px 0 0;
         font-size: 20px;
         font-weight: 800;
-        letter-spacing: 0.04em;
-        color: #2b2118;
+        letter-spacing: 0.02em;
+        color: #18181b;
       }
 
       .splash-sub {
         margin: 8px 0 0;
         font-size: 13px;
-        color: #8a7a69;
+        color: #71717a;
         display: flex;
         align-items: center;
         gap: 6px;
@@ -122,7 +122,7 @@
         width: 5px;
         height: 5px;
         border-radius: 999px;
-        background: #d96b27;
+        background: #f04e23;
         display: block;
         animation: splash-dot 1.2s ease-in-out infinite;
       }
@@ -194,7 +194,7 @@
       }
     </style>
   </head>
-  <body class="bg-cream-100 text-ink-900 antialiased selection:bg-warm-500/20">
+  <body class="bg-surface-100 text-ink-900 antialiased selection:bg-tomato-500/20">
     <div id="app-splash" aria-hidden="true">
       <div class="splash-badge-wrap">
         <span class="splash-ring"></span>
@@ -204,29 +204,29 @@
             <path
               class="splash-steam"
               d="M23 23c0-3 2.5-4.5 2.5-7.5"
-              stroke="#FAF7F2"
+              stroke="#FFFFFF"
               stroke-width="3.4"
               stroke-linecap="round"
             />
             <path
               class="splash-steam splash-steam-2"
               d="M32 24.5c0-3.5 2.5-5 2.5-8.5"
-              stroke="#FAF7F2"
+              stroke="#FFFFFF"
               stroke-width="3.4"
               stroke-linecap="round"
             />
             <path
               class="splash-steam splash-steam-3"
               d="M41 23c0-3 2.5-4.5 2.5-7.5"
-              stroke="#FAF7F2"
+              stroke="#FFFFFF"
               stroke-width="3.4"
               stroke-linecap="round"
             />
             <path
               d="M14 33h36c0 10.5-8 17.5-18 17.5S14 43.5 14 33Z"
-              fill="#FAF7F2"
+              fill="#FFFFFF"
             />
-            <rect x="24" y="49" width="16" height="3.5" rx="1.75" fill="#F2ECE1" />
+            <rect x="24" y="49" width="16" height="3.5" rx="1.75" fill="#FFE4D6" />
           </svg>
         </div>
       </div>

@@ -3,6 +3,7 @@ import howToCook from './howtocook.json' with { type: 'json' };
 import homeRecipes from './home-recipes.json' with { type: 'json' };
 import lightRecipes from './light-recipes.json' with { type: 'json' };
 import { CUISINE_LIST, CUSTOM_CUISINE } from '../shared/cuisines.js';
+import { detectDuration, detectHeat, detectStage } from '../shared/cooking-stages.js';
 import { getCustomDishById, getCustomDishes } from './custom-dishes.js';
 import { fridgeNames } from './ingredients.js';
 
@@ -328,14 +329,15 @@ async function fetchRemoteFilePaths(fetchImpl = fetch) {
 }
 
 export async function getOpenRecipesIndex(kv, { forceRefresh = false, fetchImpl = fetch } = {}) {
+  const indexKV = kv?.root || kv;
   const now = Date.now();
   if (!forceRefresh && memoryIndex && now - memoryIndexAt < INDEX_TTL_MS) {
     return memoryIndex;
   }
 
-  if (!forceRefresh && kv) {
+  if (!forceRefresh && indexKV) {
     try {
-      const cachedRaw = await kv.get(INDEX_CACHE_KEY);
+      const cachedRaw = await indexKV.get(INDEX_CACHE_KEY);
       if (cachedRaw) {
         const parsed = JSON.parse(cachedRaw);
         if (
@@ -366,9 +368,9 @@ export async function getOpenRecipesIndex(kv, { forceRefresh = false, fetchImpl 
   memoryIndex = items;
   memoryIndexAt = now;
 
-  if (kv) {
+  if (indexKV) {
     try {
-      await kv.put(INDEX_CACHE_KEY, JSON.stringify({ cachedAt: now, added, changed: [...files.changed] }));
+      await indexKV.put(INDEX_CACHE_KEY, JSON.stringify({ cachedAt: now, added, changed: [...files.changed] }));
     } catch {
       // 缓存写失败不影响接口返回
     }
@@ -565,38 +567,6 @@ function cleanMdLine(line) {
     .replace(/[*`#>]/g, '')
     .replace(/\s+/g, ' ')
     .trim();
-}
-
-function detectStage(text, index, total) {
-  if (/切|洗|泡|去|剥|剁|拍|改刀|准备|解冻|撕/.test(text) || index === 0) {
-    return { stage: 'prep', stageLabel: '备料切配' };
-  }
-  if (/焯水|腌|冷水下锅|去腥|抓匀|上浆/.test(text)) {
-    return { stage: 'blanch', stageLabel: '焯水腌制' };
-  }
-  if (/盛出|装盘|出锅|撒上葱花|撒芝麻|关火|浇在/.test(text) || index === total - 1) {
-    return { stage: 'plate', stageLabel: '装盘出锅' };
-  }
-  if (/炖|焖|煮|小火|转小火|熬|蒸|收汁/.test(text)) {
-    return { stage: 'stew', stageLabel: '炖煮收汁' };
-  }
-  if (/生抽|老抽|豆瓣酱|盐|糖|醋|蚝油|料酒|调味|酱汁/.test(text)) {
-    return { stage: 'season', stageLabel: '调味翻炒' };
-  }
-  return { stage: 'sear', stageLabel: '热油煸炒' };
-}
-
-function detectHeat(text) {
-  if (/大火|猛火|高火/.test(text)) return '大火';
-  if (/中小火/.test(text)) return '中小火';
-  if (/中火/.test(text)) return '中火';
-  if (/小火|微火|文火/.test(text)) return '小火';
-  return '';
-}
-
-function detectDuration(text) {
-  const m = text.match(/(\d+\s*[-~～到]?\s*\d*\s*(?:分钟|秒|小时))/);
-  return m ? m[1].replace(/\s+/g, '') : '';
 }
 
 function encodeRemotePath(pathStr) {

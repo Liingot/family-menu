@@ -1,14 +1,23 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createMemoryKV } from '../server/kv.js';
+import { createScopedKV, createSpace } from '../server/space.js';
 import { handleApiRequest } from '../server/router.js';
 import { clearSelection, toggleSelectionItem } from '../server/selection.js';
 
-function shoppingApi() {
-  const kv = createMemoryKV();
-  const call = (path, options) => handleApiRequest({
-    request: new Request('https://example.com/api/' + path, options),
-    env: { FAMILY_MENU_KV: kv },
+async function shoppingApi() {
+  const rootKV = createMemoryKV();
+  const { spaceId } = await createSpace(rootKV, 'shopping-test-home');
+  const kv = createScopedKV(rootKV, spaceId);
+  const call = (path, options = {}) => handleApiRequest({
+    request: new Request('https://example.com/api/' + path, {
+      ...options,
+      headers: {
+        ...(options.headers || {}),
+        'X-Family-Space': spaceId,
+      },
+    }),
+    env: { FAMILY_MENU_KV: rootKV },
   });
   return {
     kv,
@@ -18,7 +27,7 @@ function shoppingApi() {
 }
 
 test('用餐人数只换算明确用量，调整人数后原用量的勾选失效，额外物品不受影响', async () => {
-  const { kv, list, patch } = shoppingApi();
+  const { kv, list, patch } = await shoppingApi();
   await patch({ action: 'add', name: ' 牛奶  2 盒 ' });
   const [milk] = (await list()).items;
   assert.equal(milk.name, '牛奶 2 盒');
@@ -43,7 +52,7 @@ test('用餐人数只换算明确用量，调整人数后原用量的勾选失�
 });
 
 test('空菜单也能增删额外物品，重复添加、无效人数和过期操作被拒绝', async () => {
-  const { patch, list } = shoppingApi();
+  const { patch, list } = await shoppingApi();
   for (const people of [0, 13, 2.5, '3', null]) {
     assert.equal((await patch({ action: 'people', people })).status, 400);
   }

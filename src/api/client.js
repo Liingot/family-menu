@@ -1,11 +1,25 @@
+let activeSpaceId = '';
+let unauthorizedHandler = null;
+
+export function setSpaceId(id) {
+  activeSpaceId = typeof id === 'string' ? id.trim() : '';
+}
+
+export function setUnauthorizedHandler(fn) {
+  unauthorizedHandler = typeof fn === 'function' ? fn : null;
+}
+
 async function request(path, options = {}) {
-  const { method = 'GET', body, noCache = false } = options;
+  const { method = 'GET', body, noCache = false, skipSpace = false } = options;
   const headers = {};
   if (body !== undefined) {
     headers['Content-Type'] = 'application/json';
   }
   if (noCache) {
     headers['Cache-Control'] = 'no-cache';
+  }
+  if (!skipSpace && activeSpaceId) {
+    headers['X-Family-Space'] = activeSpaceId;
   }
 
   let res;
@@ -31,12 +45,35 @@ async function request(path, options = {}) {
   }
 
   if (!res.ok) {
-    throw new Error(data?.error || `操作失败（${res.status}）`);
+    if (res.status === 401 && data?.code === 'SPACE_REQUIRED' && !skipSpace) {
+      unauthorizedHandler?.();
+    }
+    const err = new Error(data?.error || `操作失败（${res.status}）`);
+    err.status = res.status;
+    err.code = data?.code || '';
+    throw err;
   }
   return data;
 }
 
 export const api = {
+  createSpace(passcode) {
+    return request('/api/space/create', {
+      method: 'POST',
+      body: { passcode },
+      skipSpace: true,
+    });
+  },
+  joinSpace(passcode) {
+    return request('/api/space/join', {
+      method: 'POST',
+      body: { passcode },
+      skipSpace: true,
+    });
+  },
+  verifySpace() {
+    return request('/api/space/verify', { noCache: true });
+  },
   getRecipes({ cuisine = '全部', q = '', page = 1, pageSize = 12, refresh = false, batch = 0, seed = 0 } = {}) {
     const params = new URLSearchParams({
       cuisine,

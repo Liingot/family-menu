@@ -132,27 +132,31 @@ async function copyList(all) {
         <button type="button" class="shrink-0 font-bold py-2" @click="emit('refresh')">重试</button>
       </div>
       <div v-if="loading && !shopping" role="status" class="py-12 flex justify-center gap-2 text-sm text-ink-700">
-        <Loader2 class="w-5 h-5 animate-spin text-warm-600" aria-hidden="true" />正在汇总食材…
+        <Loader2 class="w-5 h-5 animate-spin text-tomato-500" aria-hidden="true" />正在汇总食材…
       </div>
       <template v-else-if="shopping">
         <div class="flex items-center justify-between gap-2 text-sm">
           <div v-if="dishCount" class="flex items-center gap-2">
-            <label class="relative">
+            <label
+              class="relative inline-flex items-center h-9 pl-3 pr-2.5 gap-1.5 rounded-xl border border-surface-300/80 bg-white text-sm font-bold text-ink-900 shadow-sm cursor-pointer focus-within:ring-2 focus-within:ring-tomato-500/30 focus-within:border-tomato-500 transition"
+              :class="{ 'opacity-50 pointer-events-none': busy }"
+            >
+              <span aria-hidden="true" class="tabular-nums leading-none">{{ people }} 人</span>
+              <ChevronDown aria-hidden="true" class="w-4 h-4 text-ink-500 shrink-0" />
               <select
                 aria-label="用餐人数" :value="people" :disabled="busy"
-                class="h-10 pl-3 pr-7 rounded-xl font-bold appearance-none bg-white border border-cream-200 disabled:opacity-50"
+                class="absolute inset-0 w-full h-full opacity-0 cursor-pointer"
                 @change="setPeople"
               >
                 <option v-for="n in 12" :key="n" :value="n">{{ n }} 人</option>
               </select>
-              <ChevronDown aria-hidden="true" class="pointer-events-none absolute right-2 top-3 w-4 h-4" />
             </label>
-            <span class="text-xs text-ink-700">{{ dishCount }} 道菜 · 原谱按 2 人估算</span>
+            <span class="text-xs text-ink-500">{{ dishCount }} 道菜 · 原谱按 2 人估算</span>
           </div>
-          <span v-else class="text-ink-700">额外采购</span>
+          <span v-else class="text-ink-700 font-medium">额外采购</span>
           <button
             ref="addButton" type="button" :aria-expanded="adding" :disabled="updating"
-            class="h-10 shrink-0 flex items-center gap-1 text-warm-700 font-bold disabled:opacity-50" @click="toggleAdd"
+            class="h-10 px-2.5 shrink-0 flex items-center gap-1 rounded-full text-tomato-600 hover:bg-tomato-50 font-bold disabled:opacity-50 transition" @click="toggleAdd"
           >
             <Plus v-if="!adding" class="w-4 h-4" aria-hidden="true" />
             {{ adding ? '取消' : '加物品' }}
@@ -161,17 +165,17 @@ async function copyList(all) {
         <form v-if="adding" class="flex gap-2" @submit.prevent="addExtra" @keydown.esc.stop="toggleAdd">
           <input
             ref="addField" v-model="draft" type="text" maxlength="40" :readonly="updating" aria-label="额外物品"
-            placeholder="如 牛奶 2 盒" class="min-w-0 flex-1 px-3 h-11 rounded-xl border border-cream-300 bg-white text-base"
+            placeholder="如 牛奶 2 盒" class="min-w-0 flex-1 px-3.5 h-11 rounded-xl border border-surface-300 bg-white text-base focus:outline-none focus:border-tomato-500"
           />
           <button
             type="submit" :disabled="busy || !extraName"
-            class="bg-warm-600 text-white text-sm font-bold h-11 px-4 rounded-xl disabled:opacity-50"
+            class="bg-tomato-500 hover:bg-tomato-600 text-white text-sm font-bold h-11 px-4 rounded-xl disabled:opacity-50 active:scale-95 transition"
           >添加</button>
         </form>
         <p v-if="missingText" class="rounded-xl bg-amber-50 px-3 py-2 text-xs text-amber-900 leading-relaxed break-words">
           {{ missingText }}
         </p>
-        <p v-if="!items.length && !missingText" class="py-12 text-center text-sm text-ink-700">
+        <p v-if="!items.length && !missingText" class="py-12 text-center text-sm text-ink-500">
           还没有要买的食材，可以先添加物品
         </p>
         <div ref="list" class="space-y-3">
@@ -182,14 +186,14 @@ async function copyList(all) {
             <component
               :is="foldable(category) ? 'summary' : 'h3'"
               class="flex items-center gap-1.5 font-bold text-sm text-ink-900"
-              :class="{ 'h-11 cursor-pointer bg-white border border-cream-200 rounded-2xl px-3 list-none [&::-webkit-details-marker]:hidden': foldable(category) }"
+              :class="{ 'h-11 cursor-pointer bg-white shadow-card rounded-2xl px-3.5 list-none [&::-webkit-details-marker]:hidden': foldable(category) }"
             >
-              <component :is="icons[category] || CookingPot" aria-hidden="true" class="w-4 h-4" :class="category === '已备齐' ? 'text-herb-600' : 'text-warm-600'" />
+              <component :is="icons[category] || CookingPot" aria-hidden="true" class="w-4 h-4" :class="category === '已备齐' ? 'text-fresh-600' : 'text-tomato-500'" />
               {{ category }}
               <span class="text-xs font-normal text-ink-500">{{ rows.length }}</span>
-              <ChevronDown v-if="foldable(category)" aria-hidden="true" class="w-4 h-4 ml-auto group-open:rotate-180" />
+              <ChevronDown v-if="foldable(category)" aria-hidden="true" class="w-4 h-4 ml-auto text-ink-500 group-open:rotate-180 transition-transform" />
             </component>
-            <div class="rounded-2xl bg-white border border-cream-200 divide-y divide-cream-200 px-3">
+            <div class="rounded-2xl bg-white shadow-card divide-y divide-surface-200 px-3.5">
               <div v-for="item in rows" :key="item.id" class="flex items-center">
                 <label
                   class="flex items-center flex-1 min-w-0 min-h-12 gap-3 py-2.5 cursor-pointer"
@@ -197,7 +201,7 @@ async function copyList(all) {
                 >
                   <input
                     type="checkbox"
-                    class="w-5 h-5 shrink-0 accent-herb-500 focus-visible:ring-2 focus-visible:ring-herb-500 focus-visible:ring-offset-2"
+                    class="w-5 h-5 shrink-0 accent-fresh-500 focus-visible:ring-2 focus-visible:ring-fresh-500 focus-visible:ring-offset-2"
                     :checked="item.checked" :disabled="updating || busyIds.includes(item.id)"
                     @change="checkItem($event, item)"
                   />
@@ -211,7 +215,7 @@ async function copyList(all) {
                 </label>
                 <button
                   v-if="item.extra" type="button" :aria-label="'删除' + item.name" :disabled="busy"
-                  class="h-11 w-11 flex items-center justify-center text-ink-500 disabled:opacity-50"
+                  class="h-11 w-11 flex items-center justify-center text-ink-500 hover:text-red-600 disabled:opacity-50"
                   @click="emit('update-shopping', { action: 'remove', id: item.id })"
                 >
                   <Trash2 aria-hidden="true" class="w-4 h-4" />
@@ -222,23 +226,23 @@ async function copyList(all) {
         </div>
       </template>
     </div>
-    <div v-if="items.length" class="shrink-0 px-4 pt-3 safe-bottom bg-white border-t border-cream-200">
+    <div v-if="items.length" class="shrink-0 px-4 pt-3 safe-bottom bg-white/95 backdrop-blur-md border-t border-black/[0.06]">
       <div v-if="manualCopy" class="mb-2">
         <label class="block text-xs text-ink-700">
           无法自动复制，请手动复制下方清单
-          <textarea ref="copyField" class="block w-full mt-2 p-2 h-24 rounded-xl bg-cream-100 text-base" readonly :value="listText" @keydown.esc.stop="manualCopy = false" />
+          <textarea ref="copyField" class="block w-full mt-2 p-2.5 h-24 rounded-xl bg-surface-100 text-base" readonly :value="listText" @keydown.esc.stop="manualCopy = false" />
         </label>
       </div>
       <div class="flex items-center gap-2">
         <div class="flex-1 space-y-1.5">
-          <p role="status" class="font-semibold text-sm text-herb-600">已备齐 {{ checkedCount }}/{{ items.length }}</p>
-          <div class="bg-cream-200 rounded-full h-1.5 overflow-hidden" aria-hidden="true">
-            <div class="h-full bg-herb-500 rounded-full transition-all" :style="{ width: checkedCount / items.length * 100 + '%' }" />
+          <p role="status" class="font-bold text-sm text-fresh-600 tabular-nums">已备齐 {{ checkedCount }}/{{ items.length }}</p>
+          <div class="bg-surface-200 rounded-full h-1.5 overflow-hidden" aria-hidden="true">
+            <div class="h-full bg-fresh-500 rounded-full transition-all duration-300" :style="{ width: checkedCount / items.length * 100 + '%' }" />
           </div>
         </div>
         <button
           v-if="manualCopy" type="button"
-          class="h-11 px-5 text-sm font-semibold rounded-2xl bg-cream-100 text-ink-700"
+          class="h-11 px-5 text-sm font-semibold rounded-2xl bg-surface-100 text-ink-700"
           @click="manualCopy = false"
         >收起文本</button>
         <template v-else>
@@ -248,7 +252,7 @@ async function copyList(all) {
           >{{ copyAll && copiedText === listText ? '已复制' : '复制全部' }}</button>
           <button
             type="button"
-            class="h-11 px-3 flex items-center justify-center gap-1.5 text-sm font-bold rounded-2xl bg-warm-600 text-white active:scale-95 transition"
+            class="h-11 px-3.5 flex items-center justify-center gap-1.5 text-sm font-bold rounded-2xl bg-tomato-500 hover:bg-tomato-600 text-white shadow-sm active:scale-95 transition"
             aria-live="polite" @click="copyList(allChecked)"
           >
             <Check v-if="copyAll === allChecked && copiedText === listText" aria-hidden="true" class="w-4 h-4" />

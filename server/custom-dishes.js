@@ -3,6 +3,7 @@
  */
 
 import { CUISINE_LIST, CUSTOM_CUISINE } from '../shared/cuisines.js';
+import { detectDuration, detectHeat, detectStage } from '../shared/cooking-stages.js';
 
 const VALID_CUISINES = [CUSTOM_CUISINE, ...CUISINE_LIST];
 
@@ -29,19 +30,6 @@ function base64ToBytes(base64) {
     bytes[i] = binary.charCodeAt(i);
   }
   return bytes;
-}
-
-function detectStage(text, idx, total) {
-  if (/切|洗|泡|剥|剁|拍|准备/.test(text) || idx === 0) {
-    return { stage: 'prep', stageLabel: '备料切配' };
-  }
-  if (/焯水|腌|去腥/.test(text)) return { stage: 'blanch', stageLabel: '焯水腌制' };
-  if (/装盘|出锅|盛出|关火/.test(text) || idx === total - 1) {
-    return { stage: 'plate', stageLabel: '装盘出锅' };
-  }
-  if (/炖|焖|煮|蒸|收汁/.test(text)) return { stage: 'stew', stageLabel: '炖煮收汁' };
-  if (/生抽|老抽|盐|糖|醋|调味|酱/.test(text)) return { stage: 'season', stageLabel: '调味翻炒' };
-  return { stage: 'sear', stageLabel: '热油煸炒' };
 }
 
 export async function getCustomDishes(kv) {
@@ -73,7 +61,7 @@ export async function createCustomDish(kv, body) {
   const cuisine = VALID_CUISINES.includes(body?.cuisine) ? body.cuisine : CUSTOM_CUISINE;
   const tagline =
     normalizeStr(body?.tagline, 80) ||
-    (cuisine === CUSTOM_CUISINE ? '小李家常拿手菜' : `${cuisine} · 小李家常拿手菜`);
+    (cuisine === CUSTOM_CUISINE ? '家里私房拿手菜' : `${cuisine} · 家里私房拿手菜`);
   const cookTime = normalizeStr(body?.cookTime, 12) || '25分钟';
 
   const rawIngredients = Array.isArray(body?.ingredients) ? body.ingredients : [];
@@ -90,7 +78,14 @@ export async function createCustomDish(kv, body) {
 
   const steps = cleanStepTexts.map((text, idx) => {
     const { stage, stageLabel } = detectStage(text, idx, cleanStepTexts.length);
-    return { text, stage, stageLabel, heat: '', duration: '', image: '' };
+    return {
+      text,
+      stage,
+      stageLabel,
+      heat: detectHeat(text),
+      duration: detectDuration(text),
+      image: '',
+    };
   });
 
   // 可选上传压缩图片
@@ -108,7 +103,9 @@ export async function createCustomDish(kv, body) {
     }
     imageId = randomId('cimg');
     await kv.put(`cimg:${imageId}`, JSON.stringify({ mime: match[1], data: match[2] }));
-    image = `/api/custom-img/${imageId}`;
+    image = kv?.spaceId
+      ? `/api/custom-img/${imageId}?space=${encodeURIComponent(kv.spaceId)}`
+      : `/api/custom-img/${imageId}`;
   }
 
   const dish = {
@@ -163,7 +160,7 @@ export async function getCustomDishImage(kv, imageId) {
       status: 200,
       headers: {
         'Content-Type': parsed.mime || 'image/jpeg',
-        'Cache-Control': 'public, max-age=31536000, immutable',
+        'Cache-Control': 'private, max-age=604800',
         'X-Content-Type-Options': 'nosniff',
       },
     });

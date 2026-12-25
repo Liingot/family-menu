@@ -1,4 +1,5 @@
 import { resolveKV } from './kv.js';
+import { createScopedKV, createSpace, hasSpace, isValidSpaceId, joinSpace } from './space.js';
 import { getCalendar, dishesForRepeat } from './calendar.js';
 import { checkIngredient, getShoppingList, updateShopping } from './shopping.js';
 import {
@@ -61,19 +62,64 @@ export async function handleApiRequest(context) {
 
 async function routeApiRequest(context) {
   const request = context.request;
-  const kv = resolveKV(context);
+  const rootKV = resolveKV(context);
 
   const url = new URL(request.url);
   const pathname = url.pathname.replace(/\/+$/, '') || '/';
   const method = request.method.toUpperCase();
 
-  // 在线开源菜品实拍图同源 CDN 加速代理（无需 KV 也可直接服务）
+  // 在线开源菜品实拍图同源 CDN 加速代理（公共只读，无需空间鉴权）
   if (pathname === '/api/recipe-img' && method === 'GET') {
     const imgPath = url.searchParams.get('path') || '';
     return proxyRecipeImage(imgPath);
   }
 
-  // 在线开源菜谱分页与菜系筛选 API
+  if (!rootKV) {
+    return jsonResponse(
+      { error: '未检测到存储配置，请检查 Upstash 或 EdgeOne KV 环境变量' },
+      503
+    );
+  }
+
+  // 家庭口令建房 / 进房 / 校验（免现有空间头）
+  if (pathname === '/api/space/create' && method === 'POST') {
+    const body = await readJsonBody(request);
+    if (!body) return jsonResponse({ error: '请求格式不正确' }, 400);
+    const result = await createSpace(rootKV, body.passcode);
+    return jsonResponse(result, 201);
+  }
+
+  if (pathname === '/api/space/join' && method === 'POST') {
+    const body = await readJsonBody(request);
+    if (!body) return jsonResponse({ error: '请求格式不正确' }, 400);
+    const result = await joinSpace(rootKV, body.passcode);
+    return jsonResponse(result, 200);
+  }
+
+  if (pathname === '/api/space/verify' && method === 'GET') {
+    const headerSpaceId = (request.headers.get('X-Family-Space') || '').trim();
+    const valid = await hasSpace(rootKV, headerSpaceId);
+    return jsonResponse({ valid, spaceId: valid ? headerSpaceId : '' }, 200);
+  }
+
+  // 其余全部业务接口强制要求已注册的家庭空间（仅自建菜图片兼容 ?space= 供 <img> 加载）
+  const customImgMatch = pathname.match(/^\/api\/custom-img\/([^/]+)$/);
+  const rawSpaceId = (
+    request.headers.get('X-Family-Space') ||
+    (customImgMatch ? url.searchParams.get('space') : '') ||
+    ''
+  ).trim();
+
+  if (!isValidSpaceId(rawSpaceId) || !(await hasSpace(rootKV, rawSpaceId))) {
+    return jsonResponse(
+      { error: '请先输入家庭口令进入厨房', code: 'SPACE_REQUIRED' },
+      401
+    );
+  }
+
+  const kv = createScopedKV(rootKV, rawSpaceId);
+
+  // 在线开源菜谱分页与菜系筛选 API（合并本家庭私房菜）
   if (pathname === '/api/recipes' && method === 'GET') {
     const cuisine = url.searchParams.get('cuisine') || '全部';
     const q = url.searchParams.get('q') || '';
@@ -86,25 +132,21 @@ async function routeApiRequest(context) {
     return jsonResponse(result, 200);
   }
 
-  // 在线开源菜谱详情（实时拉取 Markdown 解析食材与分步图解）
+  // 在线开源菜谱与本家庭私房菜详情
   if (pathname === '/api/recipes/detail' && method === 'GET') {
     const id = url.searchParams.get('id') || '';
     if (!id) return jsonResponse({ error: '缺少菜品 ID' }, 400);
     const dish = await getOpenRecipeDetail({ kv, id });
-    return jsonResponse({ dish }, 200, {
-      'Cache-Control': 'public, max-age=1800',
-    });
-  }
-
-  if (!kv) {
     return jsonResponse(
-      { error: '未检测到存储配置，请检查 Upstash 或 EdgeOne KV 环境变量' },
-      503
+      { dish },
+      200,
+      id.startsWith('custom-')
+        ? { 'Cache-Control': 'private, no-store' }
+        : { 'Cache-Control': 'public, max-age=1800' }
     );
   }
 
-  // 自建菜品图片读取
-  const customImgMatch = pathname.match(/^\/api\/custom-img\/([^/]+)$/);
+  // 自建菜品图片读取（严格隔离在当前家庭空间内）
   if (customImgMatch && method === 'GET') {
     return getCustomDishImage(kv, decodeURIComponent(customImgMatch[1]));
   }
