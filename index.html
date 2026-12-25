@@ -19,8 +19,236 @@
       href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='18' fill='%23D96B27'/%3E%3Cpath d='M16 34h32c0 9.5-7.2 16-16 16s-16-6.5-16-16Z' fill='%23FAF7F2'/%3E%3Cpath d='M24 20c0-2.5 2-4 2-6M32 22c0-3 2-4.5 2-7M40 20c0-2.5 2-4 2-6' stroke='%23FAF7F2' stroke-width='3.2' stroke-linecap='round' fill='none'/%3E%3C/svg%3E"
     />
     <title>家里点菜</title>
+    <style>
+      html,
+      body {
+        margin: 0;
+        background-color: #faf7f2;
+        color: #2b2118;
+      }
+
+      #app-splash {
+        position: fixed;
+        inset: 0;
+        z-index: 9999;
+        display: flex;
+        flex-direction: column;
+        align-items: center;
+        justify-content: center;
+        background: radial-gradient(circle at 50% 38%, #fffdf9 0%, #faf7f2 62%, #f2ece1 100%);
+        font-family: -apple-system, BlinkMacSystemFont, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif;
+        transition: opacity 0.36s ease, transform 0.36s ease;
+        will-change: opacity, transform;
+      }
+
+      #app-splash.is-leaving {
+        opacity: 0;
+        transform: scale(1.03);
+        pointer-events: none;
+      }
+
+      .splash-badge-wrap {
+        position: relative;
+        width: 84px;
+        height: 84px;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+      }
+
+      .splash-ring {
+        position: absolute;
+        inset: 0;
+        border-radius: 26px;
+        background: rgba(217, 107, 39, 0.16);
+        animation: splash-pulse 1.8s ease-out infinite;
+      }
+
+      .splash-ring-2 {
+        animation-delay: 0.9s;
+      }
+
+      .splash-badge {
+        position: relative;
+        width: 76px;
+        height: 76px;
+        border-radius: 24px;
+        background: linear-gradient(145deg, #e57e36 0%, #d96b27 55%, #be581b 100%);
+        box-shadow: 0 14px 32px -10px rgba(190, 88, 27, 0.48);
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        animation: splash-float 2.2s ease-in-out infinite;
+      }
+
+      .splash-steam {
+        transform-box: fill-box;
+        transform-origin: center bottom;
+        animation: splash-steam-rise 1.6s ease-in-out infinite;
+      }
+
+      .splash-steam-2 {
+        animation-delay: 0.35s;
+      }
+
+      .splash-steam-3 {
+        animation-delay: 0.7s;
+      }
+
+      .splash-title {
+        margin: 22px 0 0;
+        font-size: 20px;
+        font-weight: 800;
+        letter-spacing: 0.04em;
+        color: #2b2118;
+      }
+
+      .splash-sub {
+        margin: 8px 0 0;
+        font-size: 13px;
+        color: #8a7a69;
+        display: flex;
+        align-items: center;
+        gap: 6px;
+      }
+
+      .splash-dots {
+        display: inline-flex;
+        align-items: center;
+        gap: 4px;
+      }
+
+      .splash-dots i {
+        width: 5px;
+        height: 5px;
+        border-radius: 999px;
+        background: #d96b27;
+        display: block;
+        animation: splash-dot 1.2s ease-in-out infinite;
+      }
+
+      .splash-dots i:nth-child(2) {
+        animation-delay: 0.18s;
+      }
+
+      .splash-dots i:nth-child(3) {
+        animation-delay: 0.36s;
+      }
+
+      @keyframes splash-float {
+        0%,
+        100% {
+          transform: translateY(0) scale(1);
+        }
+        50% {
+          transform: translateY(-4px) scale(1.02);
+        }
+      }
+
+      @keyframes splash-pulse {
+        0% {
+          transform: scale(0.92);
+          opacity: 0.65;
+        }
+        100% {
+          transform: scale(1.42);
+          opacity: 0;
+        }
+      }
+
+      @keyframes splash-steam-rise {
+        0% {
+          opacity: 0.25;
+          transform: translateY(3px) scaleY(0.85);
+        }
+        50% {
+          opacity: 1;
+          transform: translateY(-2.5px) scaleY(1.08);
+        }
+        100% {
+          opacity: 0.25;
+          transform: translateY(-6px) scaleY(0.9);
+        }
+      }
+
+      @keyframes splash-dot {
+        0%,
+        80%,
+        100% {
+          opacity: 0.3;
+          transform: translateY(0);
+        }
+        40% {
+          opacity: 1;
+          transform: translateY(-3px);
+        }
+      }
+
+      @media (prefers-reduced-motion: reduce) {
+        .splash-ring,
+        .splash-badge,
+        .splash-steam,
+        .splash-dots i {
+          animation: none;
+        }
+      }
+    </style>
   </head>
   <body class="bg-cream-100 text-ink-900 antialiased selection:bg-warm-500/20">
+    <div id="app-splash" aria-hidden="true">
+      <div class="splash-badge-wrap">
+        <span class="splash-ring"></span>
+        <span class="splash-ring splash-ring-2"></span>
+        <div class="splash-badge">
+          <svg width="46" height="46" viewBox="0 0 64 64" fill="none" xmlns="http://www.w3.org/2000/svg">
+            <path
+              class="splash-steam"
+              d="M23 23c0-3 2.5-4.5 2.5-7.5"
+              stroke="#FAF7F2"
+              stroke-width="3.4"
+              stroke-linecap="round"
+            />
+            <path
+              class="splash-steam splash-steam-2"
+              d="M32 24.5c0-3.5 2.5-5 2.5-8.5"
+              stroke="#FAF7F2"
+              stroke-width="3.4"
+              stroke-linecap="round"
+            />
+            <path
+              class="splash-steam splash-steam-3"
+              d="M41 23c0-3 2.5-4.5 2.5-7.5"
+              stroke="#FAF7F2"
+              stroke-width="3.4"
+              stroke-linecap="round"
+            />
+            <path
+              d="M14 33h36c0 10.5-8 17.5-18 17.5S14 43.5 14 33Z"
+              fill="#FAF7F2"
+            />
+            <rect x="24" y="49" width="16" height="3.5" rx="1.75" fill="#F2ECE1" />
+          </svg>
+        </div>
+      </div>
+      <p class="splash-title">今天吃什么</p>
+      <div class="splash-sub">
+        <span>热乎菜谱准备中</span>
+        <span class="splash-dots"><i></i><i></i><i></i></span>
+      </div>
+    </div>
+    <script>
+      window.__SPLASH_START__ = Date.now();
+      window.__SPLASH_FALLBACK__ = setTimeout(function () {
+        var el = document.getElementById('app-splash');
+        if (el && el.dataset.leaving !== '1') {
+          el.dataset.leaving = '1';
+          el.classList.add('is-leaving');
+          setTimeout(function () {
+            el.remove();
+          }, 380);
+        }
+      }, 6000);
+    </script>
     <div id="app"></div>
     <script type="module" src="/src/main.js"></script>
   </body>

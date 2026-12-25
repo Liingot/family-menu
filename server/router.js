@@ -1,4 +1,6 @@
 import { resolveKV } from './kv.js';
+import { getCalendar, dishesForRepeat } from './calendar.js';
+import { checkIngredient, getShoppingList, updateShopping } from './shopping.js';
 import {
   createCustomDish,
   deleteCustomDish,
@@ -7,12 +9,18 @@ import {
 import {
   getOpenRecipeDetail,
   listOpenRecipes,
+  matchFridge,
   proxyRecipeImage,
+  resolveMeal,
+  suggestMeal,
 } from './open-recipes.js';
 import {
+  addMeal,
   clearSelection,
   getSelection,
   toggleSelectionItem,
+  undoRemoval,
+  updateOrdererName,
   updateSelectionItem,
 } from './selection.js';
 
@@ -22,6 +30,8 @@ function jsonResponse(data, status = 200, extraHeaders = {}) {
     headers: {
       'Content-Type': 'application/json; charset=utf-8',
       'Cache-Control': 'no-store, no-cache, must-revalidate',
+      Pragma: 'no-cache',
+      Expires: '0',
       'X-Content-Type-Options': 'nosniff',
       ...extraHeaders,
     },
@@ -111,6 +121,8 @@ async function routeApiRequest(context) {
         name: dish.name,
         cuisine: dish.cuisine,
         image: dish.image,
+        orderedBy: body.orderedBy,
+        orderedById: body.orderedById,
       });
       selection = toggled.selection;
     }
@@ -127,7 +139,9 @@ async function routeApiRequest(context) {
   if (pathname === '/api/selection') {
     if (method === 'GET') {
       const selection = await getSelection(kv);
-      return jsonResponse({ selection });
+      const shopping = url.searchParams.get('shopping') === '1'
+        ? await getShoppingList(kv, selection) : undefined;
+      return jsonResponse({ selection, shopping });
     }
     if (method === 'DELETE') {
       const result = await clearSelection(kv);
@@ -136,10 +150,58 @@ async function routeApiRequest(context) {
     return jsonResponse({ error: '不支持的请求方式' }, 405);
   }
 
+  if (pathname === '/api/shopping' && method === 'PATCH') {
+    const body = await readJsonBody(request);
+    const update = body?.action ? updateShopping : checkIngredient;
+    return jsonResponse(await update(kv, await getSelection(kv), body));
+  }
+
+  if (pathname === '/api/recipes/meal' && method === 'GET') {
+    return jsonResponse({ groups: suggestMeal(await getSelection(kv)) });
+  }
+
+  if (pathname === '/api/recipes/fridge' && method === 'POST') {
+    const body = await readJsonBody(request);
+    const ingredients = body?.ingredients;
+    if (!Array.isArray(ingredients) || ingredients.length > 40 ||
+        ingredients.some((name) => typeof name !== 'string' || !name.trim() || name.length > 20)) {
+      return jsonResponse({ error: '最多选择 40 种食材，每种 1 至 20 个字' }, 400);
+    }
+    return jsonResponse(await matchFridge(kv, ingredients.map((name) => name.trim())));
+  }
+
+  if (pathname === '/api/calendar' && method === 'GET') {
+    return jsonResponse(await getCalendar(kv, url.searchParams.get('month')));
+  }
+
+  if (pathname === '/api/selection/repeat' && method === 'POST') {
+    const body = await readJsonBody(request);
+    const dishes = await dishesForRepeat(kv, body?.date);
+    return jsonResponse(await addMeal(kv, dishes, body));
+  }
+
+  if (pathname === '/api/selection/meal' && method === 'POST') {
+    const body = await readJsonBody(request);
+    const dishes = resolveMeal(body?.ids);
+    if (!dishes) return jsonResponse({ error: '请重新搭配荤菜、素菜和凉菜各一道' }, 400);
+    return jsonResponse(await addMeal(kv, dishes, body));
+  }
+
+  if (pathname === '/api/selection/undo' && method === 'POST') {
+    return jsonResponse(await undoRemoval(kv, await readJsonBody(request)));
+  }
+
   if (pathname === '/api/selection/toggle' && method === 'POST') {
     const body = await readJsonBody(request);
     if (!body) return jsonResponse({ error: '请求格式不正确' }, 400);
     const result = await toggleSelectionItem(kv, body);
+    return jsonResponse(result);
+  }
+
+  if (pathname === '/api/selection/orderer' && method === 'PATCH') {
+    const body = await readJsonBody(request);
+    if (!body) return jsonResponse({ error: '请求格式不正确' }, 400);
+    const result = await updateOrdererName(kv, body);
     return jsonResponse(result);
   }
 

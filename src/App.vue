@@ -1,29 +1,60 @@
 <script setup>
 import { ref, computed, watch, nextTick, onMounted, onUnmounted } from 'vue';
 import {
-  BookOpen,
-  Check,
-  Clock,
+  ArrowUpToLine,
+  CalendarDays,
+  Dices,
   Loader2,
   Plus,
+  Refrigerator,
   RefreshCw,
   Search,
+  ShoppingBasket,
   Sparkles,
   UtensilsCrossed,
 } from 'lucide-vue-next';
-import { CUISINE_LIST } from '../shared/cuisines.js';
+import { CUISINE_LIST, CUSTOM_CUISINE } from '../shared/cuisines.js';
 import { api } from './api/client.js';
 import RecipeGuideModal from './components/RecipeGuideModal.vue';
 import TodayMenuDrawer from './components/TodayMenuDrawer.vue';
+import DishCard from './components/DishCard.vue';
+import MealPicker from './components/MealPicker.vue';
+import KitchenDrawer from './components/KitchenDrawer.vue';
 import AddDishModal from './components/AddDishModal.vue';
 
 const PAGE_SIZE = 12;
+const DEVICE_ID_KEY = 'fm_device_id';
+const ORDERER_NAME_KEY = 'fm_orderer_name';
 // 一次浏览共用同一个顺序，换推荐、切分类和翻页都不重新洗牌。
 let homeSeed = 1 + Math.floor(Math.random() * 0xffffffff);
 
-const cuisineTabs = ref(['全部', ...CUISINE_LIST].map((name) => ({ name, count: 0 })));
+function getOrCreateDeviceId() {
+  try {
+    const saved = localStorage.getItem(DEVICE_ID_KEY);
+    if (saved) return saved;
+    const generated = `u-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
+    localStorage.setItem(DEVICE_ID_KEY, generated);
+    return generated;
+  } catch {
+    return `u-${Math.random().toString(36).slice(2, 10)}`;
+  }
+}
+
+function readSavedOrdererName() {
+  try {
+    return (localStorage.getItem(ORDERER_NAME_KEY) || '').trim().slice(0, 16);
+  } catch {
+    return '';
+  }
+}
+
+const myDeviceId = getOrCreateDeviceId();
+const myOrdererName = ref(readSavedOrdererName());
+
+const cuisineTabs = ref(['全部', CUSTOM_CUISINE, ...CUISINE_LIST].map((name) => ({ name, count: 0 })));
 const dishes = ref([]);
 const selectedItems = ref([]);
+const menuUpdatedAt = ref(null);
 const recommendations = ref([]);
 const changingBatch = ref(false);
 let recommendationBatch = 0;
@@ -54,10 +85,31 @@ const guideDetailError = ref('');
 const detailCache = new Map();
 
 const drawerOpen = ref(false);
+const initialShopping = ref(false);
+const shoppingUpdating = ref(false);
+const extraCount = ref(0);
+const showBar = computed(() => selectedItems.value.length || extraCount.value);
+const mealOpen = ref(false);
+const mealBusy = ref(false);
+const mealError = ref('');
+const kitchenTab = ref('');
+const calendarDate = ref('');
+const kitchenBusy = ref(false);
+const kitchenError = ref('');
+const selectionIds = computed(() => selectedItems.value.map((item) => item.dishId));
+const undo = ref(null);
 const addDishOpen = ref(false);
 const busyDishId = ref('');
+const syncingSelection = ref(false);
+const shoppingOpen = ref(false);
+const shopping = ref(null);
+const shoppingError = ref('');
+const shoppingBusyIds = ref([]);
+const shoppingLoading = computed(() => shoppingOpen.value && !shopping.value && !shoppingError.value);
+let shoppingSyncSeq = 0;
 
 const loadMoreSentinel = ref(null);
+const showBackToTop = ref(false);
 const tabButtonRefs = ref({});
 const searchBarRef = ref(null);
 const searchInputRef = ref(null);
@@ -67,17 +119,14 @@ const toastVisible = ref(false);
 let toastTimer = null;
 let pollTimer = null;
 let searchDebounce = null;
+let splashDismissTimer = null;
+let splashFallbackTimer = null;
+let splashRemoveTimer = null;
 let listFetchSeq = 0;
 let detailFetchSeq = 0;
+let selectionSyncSeq = 0;
+let selectionHydrated = false;
 let observer = null;
-
-const mealGreeting = computed(() => {
-  const hour = new Date().getHours();
-  if (hour < 10) return '早安 · 提前选好今天想吃的菜，我来做';
-  if (hour < 14) return '午饭时间 · 挑几道想吃的，我来做';
-  if (hour < 20) return '晚饭时间 · 挑几道想吃的，我来做';
-  return '宵夜或明天想吃啥 · 点一下，我来做';
-});
 
 const selectedMap = computed(() => {
   const map = new Map();
@@ -87,18 +136,69 @@ const selectedMap = computed(() => {
   return map;
 });
 
-function showToast(msg) {
+function getItemVoters(item) {
+  if (Array.isArray(item?.voters) && item.voters.length > 0) return item.voters;
+  if (item?.orderedById) {
+    return [{ id: item.orderedById, name: item.orderedBy || '' }];
+  }
+  return [];
+}
+
+function getItemVoteState(item) {
+  if (!item) return 'none';
+  const voters = getItemVoters(item);
+  if (voters.length === 0) return 'mine';
+  const iVoted = voters.some((v) => v.id === myDeviceId);
+  const otherVoted = voters.some((v) => v.id !== myDeviceId);
+  if (iVoted && otherVoted) return 'both';
+  if (otherVoted) return 'other';
+  return 'mine';
+}
+
+function getDishVoteState(dishId) {
+  return getItemVoteState(selectedMap.value.get(dishId));
+}
+
+function getOtherVoter(item) {
+  return getItemVoters(item).find((v) => v.id !== myDeviceId) || null;
+}
+
+function getOtherOrdererLabel(dishId) {
+  const other = getOtherVoter(selectedMap.value.get(dishId));
+  if (!other) return '';
+  return other.name || 'TA';
+}
+
+function applySelection(selection) {
+  selectionSyncSeq++;
+  selectedItems.value = selection.items;
+  menuUpdatedAt.value = selection.updatedAt;
+  extraCount.value = selection.shoppingExtras?.length || 0;
+  selectionHydrated = true;
+}
+
+function showToast(msg, removal = null) {
+  undo.value = removal;
   toastText.value = msg;
   toastVisible.value = true;
   if (toastTimer) clearTimeout(toastTimer);
   toastTimer = setTimeout(() => {
     toastVisible.value = false;
     toastTimer = null;
-  }, 2000);
+  }, removal ? 6000 : 2000);
 }
 
 function scrollPageToTop() {
   window.scrollTo({ top: 0, behavior: 'instant' });
+}
+
+function updateBackToTop() {
+  showBackToTop.value = window.scrollY >= window.innerHeight;
+}
+
+function backToTop() {
+  scrollPageToTop();
+  tabButtonRefs.value[activeCuisine.value]?.focus({ preventScroll: true });
 }
 
 function openSearch() {
@@ -231,13 +331,208 @@ watch(keyword, () => {
   }, 260);
 });
 
-async function syncSelection({ silent = true } = {}) {
+async function syncSelection({ silent = true, notifyIncoming = true, afterShoppingUpdate = false } = {}) {
+  const withShopping = shoppingOpen.value;
+  if (withShopping && (shoppingBusyIds.value.length || (shoppingUpdating.value && !afterShoppingUpdate))) return false;
+  const seq = ++selectionSyncSeq;
+  if (withShopping) shoppingSyncSeq = seq;
+  if (!silent) syncingSelection.value = true;
   try {
-    const res = await api.getSelection();
-    selectedItems.value = res.selection?.items || [];
+    const res = await api.getSelection(withShopping);
+    if (seq !== selectionSyncSeq) return false;
+    if (withShopping && shoppingOpen.value) {
+      if (!res?.shopping) throw new Error('买菜清单加载失败，请重试');
+      shopping.value = res.shopping;
+      shoppingError.value = '';
+    }
+    const nextItems = res.selection?.items || [];
+    if (selectionHydrated && notifyIncoming) {
+      const prevMap = new Map(selectedItems.value.map((i) => [i.dishId, i]));
+      const meTooByOther = [];
+      const addedByOther = [];
+
+      for (const item of nextItems) {
+        const prev = prevMap.get(item.dishId);
+        const nextOther = getOtherVoter(item);
+        if (!prev) {
+          if (nextOther) addedByOther.push({ item, who: nextOther.name || 'TA' });
+        } else {
+          const prevOther = getOtherVoter(prev);
+          if (!prevOther && nextOther) {
+            meTooByOther.push({ item, who: nextOther.name || 'TA' });
+          }
+        }
+      }
+
+      if (meTooByOther.length === 1) {
+        showToast(`❤️ ${meTooByOther[0].who}也想吃「${meTooByOther[0].item.name}」`);
+      } else if (meTooByOther.length > 1) {
+        showToast(`❤️ ${meTooByOther[0].who}也想吃「${meTooByOther[0].item.name}」等 ${meTooByOther.length} 道菜`);
+      } else if (addedByOther.length === 1) {
+        showToast(`${addedByOther[0].who}刚点了「${addedByOther[0].item.name}」`);
+      } else if (addedByOther.length > 1) {
+        showToast(`${addedByOther[0].who}刚点了「${addedByOther[0].item.name}」等 ${addedByOther.length} 道菜`);
+      }
+    }
+    applySelection(res.selection);
+    return true;
   } catch (err) {
-    if (!silent) showToast(err.message || '同步菜单失败');
+    if (seq !== selectionSyncSeq) return false;
+    if (withShopping && shoppingOpen.value) shoppingError.value = err.message || '同步清单失败';
+    else if (!silent) showToast(err.message || '同步菜单失败');
+    return false;
+  } finally {
+    if (shoppingSyncSeq === seq) shoppingSyncSeq = 0;
+    if (!silent) syncingSelection.value = false;
   }
+}
+
+function handleShoppingOpen(open) {
+  shoppingOpen.value = open;
+  shopping.value = null;
+  shoppingError.value = '';
+  if (open) syncSelection({ notifyIncoming: false });
+}
+
+async function handleCheckIngredient({ id, checked }) {
+  const item = shopping.value?.items.find((row) => row.id === id);
+  if (!item || shoppingBusyIds.value.includes(id)) return;
+  // 勾选即时生效，忽略写入前发出的旧轮询，其他食材仍可操作。
+  selectionSyncSeq++;
+  shoppingBusyIds.value.push(id);
+  item.checked = checked;
+  try {
+    await api.checkIngredient({ id, checked });
+  } catch (err) {
+    item.checked = !checked;
+    showToast(err.message || '备菜状态保存失败');
+  } finally {
+    shoppingBusyIds.value = shoppingBusyIds.value.filter((key) => key !== id);
+    if (!shoppingBusyIds.value.length && shoppingOpen.value) syncSelection({ notifyIncoming: false });
+  }
+}
+
+async function handleUpdateShopping(body) {
+  if (shoppingUpdating.value) return;
+  shoppingUpdating.value = true;
+  shoppingError.value = '';
+  selectionSyncSeq++;
+  try {
+    const { selection } = await api.updateShopping(body);
+    applySelection(selection);
+    if (shoppingOpen.value) await syncSelection({ notifyIncoming: false, afterShoppingUpdate: true });
+  } catch (err) {
+    shoppingError.value = err.message || '清单保存失败';
+    showToast(shoppingError.value);
+  } finally {
+    shoppingUpdating.value = false;
+  }
+}
+
+function openDrawer(buy = false) {
+  initialShopping.value = buy;
+  drawerOpen.value = true;
+  if (!buy) syncSelection({ notifyIncoming: false });
+}
+
+function switchKitchen(tab) {
+  if (kitchenBusy.value) return;
+  kitchenError.value = '';
+  kitchenTab.value = tab;
+  if (!tab) calendarDate.value = '';
+}
+
+async function addFromKitchen({ dish, date }) {
+  if (kitchenBusy.value) return;
+  kitchenBusy.value = true;
+  kitchenError.value = '';
+  selectionSyncSeq++;
+  try {
+    const orderer = { orderedBy: myOrdererName.value, orderedById: myDeviceId };
+    const result = date
+      ? await api.repeatMeal({ date, ...orderer })
+      : await api.toggleSelection(dish, orderer, { addOnly: true });
+    applySelection(result.selection);
+    if (date) {
+      kitchenTab.value = '';
+      calendarDate.value = '';
+      showToast(result.added ? `已加入 ${result.added} 道菜` : '这些菜都在菜单里了');
+    }
+  } catch (err) {
+    kitchenError.value = err.message || '加入失败，请重试';
+  } finally {
+    kitchenBusy.value = false;
+  }
+}
+
+async function confirmMeal(meal) {
+  if (mealBusy.value) return;
+  mealBusy.value = true;
+  mealError.value = '';
+  selectionSyncSeq++;
+  try {
+    const { selection, added } = await api.addMeal({
+      ids: meal.map((dish) => dish.id),
+      orderedBy: myOrdererName.value,
+      orderedById: myDeviceId,
+    });
+    applySelection(selection);
+    mealOpen.value = false;
+    showToast(added ? `已加入 ${added} 道菜` : '这些菜都在菜单里了');
+  } catch (err) {
+    mealError.value = err.message || '加入失败，请重试';
+  } finally {
+    mealBusy.value = false;
+  }
+}
+
+async function undoRemoval() {
+  if (busyDishId.value || !undo.value) return;
+  busyDishId.value = undo.value.dishId;
+  selectionSyncSeq++;
+  try {
+    const { selection } = await api.undoRemoval(undo.value);
+    applySelection(selection);
+    showToast('已恢复到菜单');
+    if (shoppingOpen.value) syncSelection({ notifyIncoming: false });
+  } catch (err) {
+    showToast(err.message || '恢复失败');
+  } finally {
+    busyDishId.value = '';
+  }
+}
+
+async function handleRefreshDrawer() {
+  shoppingError.value = '';
+  const ok = await syncSelection({ silent: false, notifyIncoming: false });
+  if (ok) showToast(shoppingOpen.value ? '已同步买菜清单' : '已同步最新菜单');
+}
+
+async function handleUpdateOrdererName(rawName) {
+  const clean = String(rawName || '').trim().slice(0, 16);
+  myOrdererName.value = clean;
+  try {
+    if (clean) localStorage.setItem(ORDERER_NAME_KEY, clean);
+    else localStorage.removeItem(ORDERER_NAME_KEY);
+  } catch {
+    // 忽略隐私模式存储限制
+  }
+
+  const hasMineInMenu = selectedItems.value.some((i) =>
+    getItemVoters(i).some((v) => v.id === myDeviceId)
+  );
+  if (hasMineInMenu) {
+    selectionSyncSeq++;
+    try {
+      const res = await api.updateOrdererName({ orderedById: myDeviceId, orderedBy: clean });
+      if (res.selection?.items) {
+        applySelection(res.selection);
+      }
+    } catch {
+      // 保留本地称呼，下次点菜自动生效
+    }
+  }
+  showToast(clean ? `称呼已设为「${clean}」` : '已清除称呼');
 }
 
 async function handlePullRefresh() {
@@ -251,7 +546,7 @@ async function handlePullRefresh() {
 
 // 手机顶部触摸下拉刷新（弹窗开启时不触发）
 function onTouchStart(e) {
-  if (activeGuideDish.value || drawerOpen.value || refreshing.value) return;
+  if (kitchenTab.value || mealOpen.value || activeGuideDish.value || drawerOpen.value || addDishOpen.value || refreshing.value) return;
   if (window.scrollY > 2) return;
   touchStartY = e.touches[0].clientY;
   isPulling = true;
@@ -334,16 +629,40 @@ function openGuideFromDrawer(item) {
   );
 }
 
-async function handleToggleDish(dish, { closeGuideOnAdd = false } = {}) {
+async function handleToggleDish(dish, { closeGuideOnAdd = false, forceRemove = false, allowUndo = true } = {}) {
   if (busyDishId.value) return;
   busyDishId.value = dish.id;
+  selectionSyncSeq++;
   try {
-    const res = await api.toggleSelection(dish);
-    selectedItems.value = res.selection?.items || [];
-    if (closeGuideOnAdd && res.action === 'added' && activeGuideDish.value?.id === dish.id) {
+    const res = await api.toggleSelection(
+      dish,
+      {
+        orderedBy: myOrdererName.value,
+        orderedById: myDeviceId,
+      },
+      { forceRemove, allowUndo }
+    );
+    applySelection(res.selection);
+    if (
+      closeGuideOnAdd &&
+      (res.action === 'added' || res.action === 'me_too') &&
+      activeGuideDish.value?.id === dish.id
+    ) {
       closeGuideModal();
     }
-    showToast(res.action === 'added' ? `已点「${dish.name}」` : `已取消「${dish.name}」`);
+    if (res.action === 'added') {
+      showToast(`已点「${dish.name}」`);
+    } else if (res.action === 'me_too') {
+      showToast(`❤️ 已+1「${dish.name}」· 两人都想吃`);
+    } else if (res.action === 'unvoted') {
+      showToast(`已撤回对「${dish.name}」的 +1`);
+    } else {
+      const last = res.selection.lastRemoved;
+      showToast(
+        forceRemove ? `已移除「${dish.name}」` : `已取消「${dish.name}」`,
+        last?.item.dishId === dish.id ? { dishId: dish.id, expires: last.expires } : null
+      );
+    }
   } catch (err) {
     showToast(err.message || '操作失败，请重试');
   } finally {
@@ -355,7 +674,7 @@ async function handleToggleFromGuide(dish) {
   await handleToggleDish(dish, { closeGuideOnAdd: true });
 }
 
-async function handleRemoveSelected(item) {
+async function handleMeTooFromDrawer(item) {
   await handleToggleDish({
     id: item.dishId,
     name: item.name,
@@ -364,12 +683,25 @@ async function handleRemoveSelected(item) {
   });
 }
 
+async function handleRemoveSelected(item) {
+  await handleToggleDish(
+    {
+      id: item.dishId,
+      name: item.name,
+      cuisine: item.cuisine,
+      image: item.image,
+    },
+    { forceRemove: true }
+  );
+}
+
 async function handleToggleDone(item) {
   if (busyDishId.value) return;
   busyDishId.value = item.dishId;
+  selectionSyncSeq++;
   try {
     const res = await api.updateSelectionItem(item.dishId, { done: !item.done });
-    selectedItems.value = res.selection?.items || [];
+    applySelection(res.selection);
   } catch (err) {
     showToast(err.message || '更新失败');
   } finally {
@@ -378,9 +710,10 @@ async function handleToggleDone(item) {
 }
 
 async function handleUpdateNote({ dishId, note }) {
+  selectionSyncSeq++;
   try {
     const res = await api.updateSelectionItem(dishId, { note });
-    selectedItems.value = res.selection?.items || [];
+    applySelection(res.selection);
     showToast('备注已保存');
   } catch (err) {
     showToast(err.message || '保存备注失败');
@@ -388,9 +721,10 @@ async function handleUpdateNote({ dishId, note }) {
 }
 
 async function handleClearAll() {
+  selectionSyncSeq++;
   try {
     const res = await api.clearSelection();
-    selectedItems.value = res.selection?.items || [];
+    applySelection(res.selection);
     drawerOpen.value = false;
     showToast('已清空本餐菜单');
   } catch (err) {
@@ -400,16 +734,18 @@ async function handleClearAll() {
 
 async function handleCustomDishCreated({ dish, selection }) {
   if (selection?.items) {
-    selectedItems.value = selection.items;
+    applySelection(selection);
   }
   if (dish) {
     detailCache.set(dish.id, dish);
-    dishes.value = [dish, ...dishes.value.filter((d) => d.id !== dish.id)];
+    if (activeCuisine.value === CUSTOM_CUISINE) {
+      dishes.value = [dish, ...dishes.value.filter((d) => d.id !== dish.id)];
+    }
   }
   showToast(
     selection
-      ? `已添加「${dish.name}」并加入今天菜单`
-      : `已添加「${dish.name}」到菜谱`
+      ? `已存入「${CUSTOM_CUISINE}」并加入今天菜单`
+      : `已存入「${CUSTOM_CUISINE}」`
   );
   await fetchRecipesPage({ targetPage: 1, append: false });
 }
@@ -422,7 +758,7 @@ async function handleDeleteCustomDish(dish) {
     closeGuideModal();
     dishes.value = dishes.value.filter((d) => d.id !== dish.id);
     if (selectedMap.value.has(dish.id)) {
-      await handleToggleDish(dish);
+      await handleToggleDish(dish, { forceRemove: true, allowUndo: false });
     }
     showToast(`已删除「${dish.name}」`);
     await fetchRecipesPage({ targetPage: 1, append: false });
@@ -436,7 +772,7 @@ function handleVisibilityChange() {
     syncSelection({ silent: true });
     if (
       window.scrollY <= 2 && activeCuisine.value === '全部' && !searchOpen.value &&
-      !activeGuideDish.value && !drawerOpen.value && !addDishOpen.value &&
+      !kitchenTab.value && !mealOpen.value && !activeGuideDish.value && !drawerOpen.value && !addDishOpen.value &&
       !loadingInitial.value && !refreshing.value && !changingBatch.value
     ) {
       fetchRecipesPage({ shuffle: true });
@@ -465,26 +801,87 @@ watch(loadMoreSentinel, (el) => {
   bindSentinelObserver(el);
 });
 
+function handleWindowFocus() {
+  syncSelection({ silent: true });
+}
+
+function dismissAppSplash({ immediate = false } = {}) {
+  const el = document.getElementById('app-splash');
+  if (!el || el.dataset.leaving === '1') return;
+
+  if (window.__SPLASH_FALLBACK__) {
+    clearTimeout(window.__SPLASH_FALLBACK__);
+    window.__SPLASH_FALLBACK__ = null;
+  }
+  if (splashFallbackTimer) {
+    clearTimeout(splashFallbackTimer);
+    splashFallbackTimer = null;
+  }
+
+  const startTime = Number(window.__SPLASH_START__) || 0;
+  const elapsed = startTime ? Date.now() - startTime : 999;
+  const delay = immediate ? 0 : Math.max(0, 420 - elapsed);
+
+  const runLeave = () => {
+    const node = document.getElementById('app-splash');
+    if (!node || node.dataset.leaving === '1') return;
+    node.dataset.leaving = '1';
+    node.classList.add('is-leaving');
+    splashRemoveTimer = setTimeout(() => {
+      node.remove();
+      splashRemoveTimer = null;
+    }, 380);
+  };
+
+  if (delay === 0) {
+    runLeave();
+  } else {
+    if (splashDismissTimer) clearTimeout(splashDismissTimer);
+    splashDismissTimer = setTimeout(() => {
+      splashDismissTimer = null;
+      runLeave();
+    }, delay);
+  }
+}
+
 onMounted(async () => {
-  await Promise.all([
-    fetchRecipesPage({ targetPage: 1, append: false }),
-    syncSelection({ silent: true }),
-  ]);
+  updateBackToTop();
+  window.addEventListener('scroll', updateBackToTop, { passive: true });
+  window.addEventListener('resize', updateBackToTop);
+  splashFallbackTimer = setTimeout(() => {
+    dismissAppSplash({ immediate: true });
+  }, 3200);
+
+  try {
+    await Promise.all([
+      fetchRecipesPage({ targetPage: 1, append: false }),
+      syncSelection({ silent: true, notifyIncoming: false }),
+    ]);
+  } finally {
+    dismissAppSplash();
+  }
 
   pollTimer = setInterval(() => {
-    if (document.visibilityState === 'visible') {
+    if (document.visibilityState === 'visible' && !shoppingSyncSeq) {
       syncSelection({ silent: true });
     }
-  }, 8000);
+  }, 3000);
   document.addEventListener('visibilitychange', handleVisibilityChange);
+  window.addEventListener('focus', handleWindowFocus);
 });
 
 onUnmounted(() => {
+  window.removeEventListener('scroll', updateBackToTop);
+  window.removeEventListener('resize', updateBackToTop);
   if (observer) observer.disconnect();
   if (pollTimer) clearInterval(pollTimer);
   if (toastTimer) clearTimeout(toastTimer);
   if (searchDebounce) clearTimeout(searchDebounce);
+  if (splashDismissTimer) clearTimeout(splashDismissTimer);
+  if (splashFallbackTimer) clearTimeout(splashFallbackTimer);
+  if (splashRemoveTimer) clearTimeout(splashRemoveTimer);
   document.removeEventListener('visibilitychange', handleVisibilityChange);
+  window.removeEventListener('focus', handleWindowFocus);
 });
 </script>
 
@@ -501,10 +898,7 @@ onUnmounted(() => {
       <!-- 顶部吸顶区：标题 + 菜系胶囊 -->
       <header class="sticky top-0 z-30 bg-cream-100/95 backdrop-blur-md border-b border-cream-200/80">
         <div class="px-4 pt-3.5 pb-2.5 flex items-center justify-between gap-2">
-          <div v-show="!searchOpen" class="min-w-0">
-            <h1 class="text-xl font-extrabold tracking-tight text-ink-900">今天吃什么</h1>
-            <p class="text-xs text-ink-500 mt-0.5 truncate">{{ mealGreeting }}</p>
-          </div>
+          <h1 v-show="!searchOpen" class="text-xl max-[359px]:text-lg font-extrabold tracking-tight text-ink-900">今天吃什么</h1>
 
           <div v-show="searchOpen" ref="searchBarRef" class="flex-1 flex items-center gap-2">
             <div class="relative flex-1">
@@ -530,15 +924,32 @@ onUnmounted(() => {
             </button>
           </div>
 
-          <button
-            v-show="!searchOpen"
-            type="button"
-            class="w-10 h-10 rounded-2xl bg-white border border-cream-200 text-ink-700 flex items-center justify-center shrink-0 shadow-sm active:scale-95 transition"
-            aria-label="搜索菜品"
-            @click="openSearch"
-          >
-            <Search class="w-4 h-4" />
-          </button>
+          <div v-show="!searchOpen" class="flex items-center gap-1.5 shrink-0">
+            <button
+              type="button"
+              class="h-10 px-3 rounded-full bg-warm-600 text-white text-[13px] font-bold inline-flex items-center gap-1 shadow-sm active:scale-95 transition"
+              @click="mealError = ''; mealOpen = true"
+            >
+              <Dices class="w-4 h-4" aria-hidden="true" />帮我选
+            </button>
+            <button
+              type="button"
+              class="h-10 w-10 min-[360px]:w-auto min-[360px]:px-2.5 rounded-full bg-white border border-cream-200 text-ink-900 text-xs font-bold inline-flex items-center justify-center gap-1 active:scale-95 transition"
+              aria-label="自己添加一道菜"
+              @click="addDishOpen = true"
+            >
+              <Plus class="w-4 h-4" :stroke-width="2.6" />
+              <span class="max-[359px]:hidden">加菜</span>
+            </button>
+            <button
+              type="button"
+              class="w-10 h-10 rounded-full bg-white border border-cream-200 text-ink-900 flex items-center justify-center shrink-0 shadow-sm active:scale-95 transition"
+              aria-label="搜索菜品"
+              @click="openSearch"
+            >
+              <Search class="w-4 h-4" />
+            </button>
+          </div>
         </div>
 
         <!-- 菜系横向切换条（切换即回顶） -->
@@ -558,13 +969,6 @@ onUnmounted(() => {
             @click="selectCuisine(tab.name)"
           >
             {{ tab.name }}
-            <span
-              v-if="tab.count > 0"
-              class="ml-0.5 text-[11px]"
-              :class="activeCuisine === tab.name ? 'text-white/70' : 'text-ink-500'"
-            >
-              {{ tab.count }}
-            </span>
           </button>
         </div>
       </header>
@@ -584,7 +988,7 @@ onUnmounted(() => {
       <!-- 主体：双列美食实拍图画廊 + 分页加载 -->
       <main
         class="flex-1 px-4 pt-3.5"
-        :class="selectedItems.length > 0 ? 'pb-28' : 'pb-10'"
+        :class="showBar ? 'pb-28' : 'pb-10'"
       >
         <!-- 首屏加载骨架屏 -->
         <div v-if="loadingInitial" class="grid grid-cols-2 gap-3">
@@ -622,7 +1026,13 @@ onUnmounted(() => {
           class="py-16 px-4 text-center space-y-3"
         >
           <p class="text-sm font-medium text-ink-700">
-            {{ keyword.trim() ? `没搜到「${keyword.trim()}」` : '这个分类暂时还没有菜' }}
+            {{
+              keyword.trim()
+                ? `没搜到「${keyword.trim()}」`
+                : activeCuisine === CUSTOM_CUISINE
+                  ? `「${CUSTOM_CUISINE}」还没有菜品`
+                  : '这个分类暂时还没有菜'
+            }}
           </p>
           <button
             v-if="keyword.trim() && activeCuisine !== '全部'"
@@ -663,10 +1073,25 @@ onUnmounted(() => {
             class="mb-4 pb-4 border-b border-cream-300/70"
           >
             <div class="flex items-center justify-between -mt-2 mb-1">
-              <h2 id="daily-title" class="flex items-center gap-1.5 text-[15px] font-bold text-ink-900">
+              <h2 id="daily-title" class="flex items-center gap-1.5 text-[15px] font-bold text-ink-900 mr-auto">
                 <Sparkles aria-hidden="true" class="w-4 h-4 text-warm-600" />
                 今日推荐
               </h2>
+              <button
+                type="button" aria-label="冰箱食材" aria-haspopup="dialog"
+                class="flex items-center gap-1 h-11 px-2 text-[13px] font-semibold text-herb-600 rounded-xl"
+                @click="switchKitchen('fridge')"
+              >
+                <Refrigerator class="h-4 w-4" aria-hidden="true" />冰箱
+              </button>
+              <button
+                type="button" aria-label="吃饭日历" aria-haspopup="dialog"
+                class="flex items-center gap-1 h-11 px-2 text-[13px] font-semibold text-ink-700 rounded-xl"
+                @click="switchKitchen('calendar')"
+              >
+                <CalendarDays class="h-4 w-4" aria-hidden="true" />日历
+              </button>
+              <span class="h-3.5 mx-1 border-l border-cream-300" aria-hidden="true"></span>
               <button
                 type="button"
                 :disabled="changingBatch || refreshing"
@@ -678,103 +1103,31 @@ onUnmounted(() => {
               </button>
             </div>
             <div class="grid grid-cols-4 gap-2" aria-live="polite" :aria-busy="changingBatch">
-              <button
+              <DishCard
                 v-for="dish in recommendations"
                 :key="dish.id"
-                type="button"
-                class="min-w-0 rounded-xl active:scale-95 transition-transform"
-                @click="openGuideModal(dish)"
-              >
-                <span class="relative flex items-center justify-center aspect-[4/3] bg-cream-200 rounded-xl overflow-hidden">
-                  <img v-if="dish.image" :src="dish.image" alt="" class="w-full h-full object-cover" />
-                  <UtensilsCrossed v-else aria-hidden="true" class="w-5 h-5 text-warm-600" />
-                  <span
-                    v-if="selectedMap.has(dish.id)"
-                    class="absolute top-1 right-1 p-0.5 rounded-full bg-herb-500 text-white"
-                  >
-                    <Check class="w-3.5 h-3.5" aria-hidden="true" />
-                    <span class="sr-only">已点</span>
-                  </span>
-                </span>
-                <span class="mt-1.5 block truncate text-xs font-semibold text-ink-900">{{ dish.name }}</span>
-              </button>
+                :dish="dish"
+                compact
+                :busy="busyDishId === dish.id"
+                :vote="getDishVoteState(dish.id)"
+                :other-name="getOtherOrdererLabel(dish.id)"
+                @guide="openGuideModal"
+                @toggle="handleToggleDish"
+              />
             </div>
           </section>
 
           <div class="grid grid-cols-2 gap-3">
-            <article
+            <DishCard
               v-for="dish in dishes"
               :key="dish.id"
-              class="bg-white rounded-2xl overflow-hidden border shadow-[0_4px_16px_-6px_rgba(43,33,24,0.08)] flex flex-col transition cursor-pointer active:scale-[0.985]"
-              :class="
-                selectedMap.has(dish.id)
-                  ? 'border-warm-500 ring-2 ring-warm-500/20'
-                  : 'border-cream-200/90'
-              "
-              @click="openGuideModal(dish)"
-            >
-              <div class="relative aspect-[4/3] bg-gradient-to-br from-warm-500/20 to-amber-100 overflow-hidden">
-                <img
-                  v-if="dish.image"
-                  :src="dish.image"
-                  :alt="dish.name"
-                  loading="lazy"
-                  class="w-full h-full object-cover"
-                />
-                <div v-else class="w-full h-full flex flex-col items-center justify-center gap-1 text-warm-700/80">
-                  <UtensilsCrossed class="w-8 h-8 opacity-65" />
-                  <span class="text-xs font-bold px-2 truncate max-w-full">{{ dish.name }}</span>
-                </div>
-                <span
-                  class="absolute top-2 left-2 px-2 py-0.5 rounded-full bg-ink-900/60 backdrop-blur-sm text-white text-[10px] font-semibold"
-                >
-                  {{ dish.cuisine }}
-                </span>
-                <span
-                  v-if="dish.hasStepPhotos"
-                  class="absolute bottom-2 left-2 px-1.5 py-0.5 rounded-md bg-white/85 backdrop-blur-sm text-ink-900 text-[10px] font-semibold inline-flex items-center gap-0.5"
-                >
-                  <BookOpen class="w-2.5 h-2.5 text-warm-600" />
-                  实拍步骤
-                </span>
-              </div>
-
-              <div class="p-2.5 flex-1 flex flex-col justify-between gap-2">
-                <div>
-                  <h2 class="text-[15px] font-bold text-ink-900 leading-snug">
-                    <button type="button" class="block truncate text-left w-full" @click.stop="openGuideModal(dish)">
-                      {{ dish.name }}
-                    </button>
-                  </h2>
-                  <p class="text-[11px] text-ink-500 mt-0.5 line-clamp-1">
-                    {{ dish.tagline }}
-                  </p>
-                </div>
-
-                <div class="flex items-center justify-between gap-1 pt-0.5">
-                  <span class="inline-flex min-w-0 items-center gap-0.5 text-[11px] text-ink-500">
-                    <Clock class="w-3 h-3 shrink-0 max-[359px]:hidden" />
-                    <span class="truncate">{{ dish.cookTime }}</span>
-                  </span>
-
-                  <button
-                    type="button"
-                    :disabled="busyDishId === dish.id"
-                    class="h-7 px-2.5 max-[359px]:px-1.5 shrink-0 rounded-full text-xs font-bold inline-flex items-center gap-1 transition active:scale-95 disabled:opacity-60"
-                    :class="
-                      selectedMap.has(dish.id)
-                        ? 'bg-herb-500 text-white'
-                        : 'bg-warm-500 hover:bg-warm-600 text-white'
-                    "
-                    @click.stop="handleToggleDish(dish)"
-                  >
-                    <Check v-if="selectedMap.has(dish.id)" class="w-3.5 h-3.5" :stroke-width="2.8" />
-                    <Plus v-else class="w-3.5 h-3.5" :stroke-width="2.8" />
-                    <span>{{ selectedMap.has(dish.id) ? '已点' : '点菜' }}</span>
-                  </button>
-                </div>
-              </div>
-            </article>
+              :dish="dish"
+              :busy="busyDishId === dish.id"
+              :vote="getDishVoteState(dish.id)"
+              :other-name="getOtherOrdererLabel(dish.id)"
+              @guide="openGuideModal"
+              @toggle="handleToggleDish"
+            />
           </div>
 
           <!-- 触底分页哨兵与状态栏 -->
@@ -822,6 +1175,22 @@ onUnmounted(() => {
         </template>
       </main>
 
+      <div
+        v-if="showBackToTop && !drawerOpen && !activeGuideDish && !addDishOpen && !mealOpen && !kitchenTab"
+        class="fixed left-1/2 -translate-x-1/2 w-full max-w-md px-4 flex justify-end pointer-events-none z-40"
+        :class="showBar ? 'bottom-[calc(5.5rem+env(safe-area-inset-bottom))]' : 'bottom-[calc(1rem+env(safe-area-inset-bottom))]'"
+      >
+        <button
+          type="button"
+          aria-label="返回顶部"
+          title="返回顶部"
+          class="pointer-events-auto w-11 h-11 rounded-full bg-white text-ink-900 border border-cream-300 shadow-bar flex items-center justify-center active:scale-95 focus-visible:outline-warm-600"
+          @click="backToTop"
+        >
+          <ArrowUpToLine class="w-5 h-5" aria-hidden="true" />
+        </button>
+      </div>
+
       <!-- 底部悬浮「今天要做的菜」胶囊条 -->
       <Transition
         enter-active-class="transition duration-200 ease-out"
@@ -832,49 +1201,54 @@ onUnmounted(() => {
         leave-to-class="opacity-0 translate-y-4"
       >
         <div
-          v-if="selectedItems.length > 0"
+          v-if="showBar"
           class="fixed bottom-0 left-1/2 -translate-x-1/2 w-full max-w-md px-4 safe-bottom z-40 pointer-events-none"
         >
-          <button
-            type="button"
-            class="w-full h-14 pl-3 pr-2.5 rounded-full bg-ink-900/95 backdrop-blur-md text-white shadow-bar flex items-center justify-between gap-2 pointer-events-auto active:scale-[0.99] transition"
-            @click="drawerOpen = true"
-          >
-            <div class="flex items-center gap-2.5 min-w-0">
-              <div class="flex -space-x-2 shrink-0">
-                <template v-for="item in selectedItems.slice(0, 3)" :key="item.dishId">
-                  <img
-                    v-if="item.image"
-                    :src="item.image"
-                    :alt="item.name"
-                    class="w-9 h-9 rounded-full object-cover ring-2 ring-ink-900 bg-cream-200"
-                  />
-                  <span
-                    v-else
-                    class="w-9 h-9 rounded-full ring-2 ring-ink-900 bg-warm-500 text-white text-xs font-bold flex items-center justify-center"
-                  >
-                    {{ item.name.slice(0, 1) }}
-                  </span>
+          <div class="h-16 p-2 pl-4 rounded-full bg-ink-900/95 backdrop-blur-md text-white shadow-bar flex items-center gap-2 pointer-events-auto">
+            <button type="button" class="flex-1 min-w-0 flex items-center gap-2 h-12 text-sm font-bold" @click="openDrawer()">
+              <span v-if="selectedItems.length" class="flex -space-x-3 max-[359px]:hidden">
+                <template v-for="item in selectedItems.slice(0, 2)" :key="item.dishId">
+                  <img v-if="item.image" :src="item.image" alt="" class="w-8 h-8 rounded-full object-cover ring-2 ring-ink-900" />
+                  <UtensilsCrossed v-else class="w-8 h-8 p-1.5 rounded-full bg-ink-700 ring-2 ring-ink-900" />
                 </template>
-              </div>
-              <div class="text-left min-w-0">
-                <div class="text-sm font-bold leading-tight">
-                  已选 {{ selectedItems.length }} 道菜
-                </div>
-                <div class="text-[11px] text-white/70 truncate">
-                  {{ selectedItems.map((i) => i.name).join('、') }}
-                </div>
-              </div>
-            </div>
-            <span class="px-3.5 h-9 rounded-full bg-warm-500 text-white text-xs font-bold inline-flex items-center gap-1 shrink-0">
-              <UtensilsCrossed class="w-3.5 h-3.5" />
-              <span>看菜单</span>
-            </span>
-          </button>
+              </span>
+              <span class="truncate">已选 {{ selectedItems.length }} 道</span>
+            </button>
+            <button type="button" class="flex items-center justify-center gap-1.5 h-12 px-2 text-sm font-semibold" @click="openDrawer(true)">
+              <ShoppingBasket class="w-[18px] h-[18px]" />买菜
+            </button>
+            <button type="button" class="px-4 h-11 rounded-full bg-warm-600 text-white text-sm font-bold active:scale-95 transition" @click="openDrawer()">
+              看菜单
+            </button>
+          </div>
         </div>
       </Transition>
     </div>
   </div>
+
+  <KitchenDrawer
+    v-if="kitchenTab && !activeGuideDish"
+    :tab="kitchenTab"
+    :initial-date="calendarDate"
+    :menu-updated-at="menuUpdatedAt"
+    :selected-ids="selectionIds"
+    :busy="kitchenBusy"
+    :submit-error="kitchenError"
+    @switch="switchKitchen"
+    @date="calendarDate = $event; kitchenError = ''"
+    @guide="openGuideModal"
+    @add="addFromKitchen({ dish: $event })"
+    @repeat="addFromKitchen({ date: $event })"
+  />
+
+  <MealPicker
+    v-if="mealOpen"
+    :selected-ids="selectionIds"
+    :busy="mealBusy"
+    :submit-error="mealError"
+    @close="mealOpen = false"
+    @confirm="confirmMeal"
+  />
 
   <!-- 菜品制作图解抽屉（按需实时拉取开源 Markdown） -->
   <RecipeGuideModal
@@ -882,6 +1256,8 @@ onUnmounted(() => {
     :loading-detail="loadingGuideDetail"
     :detail-error="guideDetailError"
     :selected="Boolean(activeGuideDish && selectedMap.has(activeGuideDish.id))"
+    :vote-state="activeGuideDish ? getDishVoteState(activeGuideDish.id) : 'none'"
+    :ordered-by-text="activeGuideDish ? getOtherOrdererLabel(activeGuideDish.id) : ''"
     :busy="Boolean(activeGuideDish && busyDishId === activeGuideDish.id)"
     @close="closeGuideModal"
     @toggle="handleToggleFromGuide"
@@ -889,11 +1265,13 @@ onUnmounted(() => {
     @delete-custom="handleDeleteCustomDish"
   />
 
-  <!-- 搜索不到时自己添加菜品弹窗 -->
+  <!-- 自己添加菜品弹窗 -->
   <AddDishModal
     :open="addDishOpen"
     :initial-name="keyword.trim()"
     :initial-cuisine="activeCuisine"
+    :orderer-name="myOrdererName"
+    :device-id="myDeviceId"
     @close="addDishOpen = false"
     @created="handleCustomDishCreated"
     @toast="showToast"
@@ -902,17 +1280,32 @@ onUnmounted(() => {
   <!-- 今天要做的菜抽屉 -->
   <TodayMenuDrawer
     :open="drawerOpen"
+    :initial-shopping="initialShopping"
+    :shopping-updating="shoppingUpdating"
+    @update-shopping="handleUpdateShopping"
     :items="selectedItems"
     :busy-id="busyDishId"
+    :my-device-id="myDeviceId"
+    :my-orderer-name="myOrdererName"
+    :syncing="syncingSelection"
+    :shopping="shopping"
+    :shopping-loading="shoppingLoading"
+    :shopping-error="shoppingError"
+    :shopping-busy-ids="shoppingBusyIds"
+    @shopping-open="handleShoppingOpen"
+    @check-ingredient="handleCheckIngredient"
     @close="drawerOpen = false"
+    @refresh="handleRefreshDrawer"
+    @update-orderer="handleUpdateOrdererName"
     @open-guide="(dishId) => { const item = selectedItems.find((i) => i.dishId === dishId); if (item) openGuideFromDrawer(item); }"
     @toggle-done="handleToggleDone"
     @update-note="handleUpdateNote"
+    @me-too="handleMeTooFromDrawer"
     @remove="handleRemoveSelected"
     @clear="handleClearAll"
   />
 
-  <!-- 顶部轻量 Toast -->
+  <!-- 首页提示避开顶部操作，抽屉中放在遮罩上方。 -->
   <Teleport to="body">
     <Transition
       enter-active-class="transition duration-200 ease-out"
@@ -925,9 +1318,12 @@ onUnmounted(() => {
       <div
         v-if="toastVisible"
         role="status"
-        class="fixed top-4 left-1/2 -translate-x-1/2 z-[60] max-w-[85vw] px-4 py-2 rounded-full bg-ink-900/95 text-white text-sm font-medium shadow-bar pointer-events-none"
+        class="fixed left-1/2 -translate-x-1/2 z-[80] w-max max-w-[90vw] px-4 min-h-11 rounded-3xl bg-ink-900/95 text-white text-sm font-medium shadow-bar flex items-center gap-3 pointer-events-none"
+        :class="drawerOpen || activeGuideDish || addDishOpen ? 'top-4' : showBar ? 'bottom-[calc(5.5rem+env(safe-area-inset-bottom))]' : 'bottom-8'"
+        :style="showBackToTop && !drawerOpen && !activeGuideDish && !addDishOpen ? { maxWidth: 'min(19rem, 100vw - 8rem)' } : null"
       >
-        {{ toastText }}
+        <span class="py-2 truncate">{{ toastText }}</span>
+        <button v-if="undo" type="button" :disabled="!!busyDishId" class="h-11 shrink-0 text-orange-200 font-bold pointer-events-auto" @click="undoRemoval">撤销</button>
       </div>
     </Transition>
   </Teleport>

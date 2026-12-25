@@ -65,6 +65,39 @@ test('同一天推荐稳定，北京时间零点换新，换一批不重复，�
   assert.notDeepEqual(first.recommendations, (await list()).recommendations);
 });
 
+test('首页把汤类排到最后，换推荐用凉菜，仍可主动搜索和按汤羹分类浏览', async () => {
+  const kv = createMemoryKV();
+  const soup = await createCustomDish(kv, { name: '自家青菜汤' });
+  const side = await createCustomDish(kv, { name: '自家炒青菜' });
+  const soups = await list({ kv, cuisine: '汤羹' });
+  assert.ok(soups.total > 0 && soups.items.every((dish) => dish.cuisine === '汤羹'));
+  assert.equal((await list({ kv, q: '玉米排骨汤' })).items[0].name, '玉米排骨汤');
+  assert.equal((await list({ kv, q: soup.name })).items[0].id, soup.id);
+
+  for (const seed of [0, 11, 98766]) {
+    const first = await list({ kv, seed });
+    const visible = new Set(first.items.map((dish) => dish.id));
+    for (const batch of [0, 1, 7]) {
+      const { recommendations } = await list({ kv, seed, batch });
+      assert.equal(recommendations.length, 4);
+      assert.ok(recommendations.some((dish) => dish.cuisine === '凉菜'));
+      assert.ok(recommendations.every((dish) => dish.cuisine !== '汤羹' && !visible.has(dish.id)));
+    }
+    const all = [];
+    for (let page = 1; page <= Math.ceil(first.total / 30); page++) {
+      all.push(...(await list({ kv, seed, page, pageSize: 30 })).items);
+    }
+    // 自建的非汤菜原本排在全部内置菜之后，所有汤菜应移到它后面。
+    const boundary = all.findIndex((dish) => dish.id === side.id);
+    assert.ok(boundary >= 0);
+    const tail = all.slice(boundary + 1);
+    assert.equal(tail.filter((dish) => dish.cuisine === '汤羹').length, soups.total);
+    for (const name of [soup.name, '汤面', '上汤娃娃菜']) assert.ok(tail.some((dish) => dish.name === name));
+    const earlier = all.slice(0, boundary).map((dish) => dish.name);
+    for (const name of ['鸡蛋羹', '醪糟小汤圆']) assert.ok(earlier.includes(name));
+  }
+});
+
 test('长菜名点菜和取消使用同一完整 ID，长做法包含出锅步骤', async () => {
   const kv = createMemoryKV();
   const [dish] = (await list({ q: '空气炸锅脆皮现腌炸鸡' })).items;

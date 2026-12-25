@@ -33,6 +33,9 @@ export function createFileKV(filePath) {
       data[key] = String(value);
       writeStore(data);
     },
+    async putMany(entries) {
+      writeStore({ ...readStore(), ...entries });
+    },
     async delete(key) {
       const data = readStore();
       delete data[key];

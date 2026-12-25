@@ -2,7 +2,9 @@
  * 家庭自定义菜品存储（支持搜不到时手动添加，自动合并入菜谱列表与搜索）
  */
 
-import { CUISINE_LIST } from '../shared/cuisines.js';
+import { CUISINE_LIST, CUSTOM_CUISINE } from '../shared/cuisines.js';
+
+const VALID_CUISINES = [CUSTOM_CUISINE, ...CUISINE_LIST];
 
 const CUSTOM_DISHES_KEY = 'custom:dishes';
 const VALID_MIMES = new Set(['image/jpeg', 'image/png', 'image/webp']);
@@ -48,7 +50,10 @@ export async function getCustomDishes(kv) {
   if (!raw) return [];
   try {
     const parsed = JSON.parse(raw);
-    return Array.isArray(parsed) ? parsed : [];
+    if (!Array.isArray(parsed)) return [];
+    return parsed.map((d) =>
+      d?.cuisine === '小李自创品牌' ? { ...d, cuisine: CUSTOM_CUISINE } : d
+    );
   } catch {
     return [];
   }
@@ -65,8 +70,10 @@ export async function createCustomDish(kv, body) {
     throw Object.assign(new Error('请填写菜品名称'), { status: 400 });
   }
 
-  const cuisine = CUISINE_LIST.includes(body?.cuisine) ? body.cuisine : '家常荤菜';
-  const tagline = normalizeStr(body?.tagline, 80) || `${cuisine} · 家里自添拿手菜`;
+  const cuisine = VALID_CUISINES.includes(body?.cuisine) ? body.cuisine : CUSTOM_CUISINE;
+  const tagline =
+    normalizeStr(body?.tagline, 80) ||
+    (cuisine === CUSTOM_CUISINE ? '小李家常拿手菜' : `${cuisine} · 小李家常拿手菜`);
   const cookTime = normalizeStr(body?.cookTime, 12) || '25分钟';
 
   const rawIngredients = Array.isArray(body?.ingredients) ? body.ingredients : [];

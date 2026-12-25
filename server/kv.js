@@ -50,8 +50,16 @@ export function createUpstashKV(baseUrl, token, { prefix = 'fm:', fetchImpl = fe
       const result = await exec(['GET', `${prefix}${key}`]);
       return result === null || result === undefined ? null : String(result);
     },
-    async put(key, value) {
-      await exec(['SET', `${prefix}${key}`, String(value)]);
+    async getMany(keys) {
+      return exec(['MGET', ...keys.map((key) => prefix + key)]);
+    },
+    async putMany(entries) {
+      await exec(['MSET', ...Object.entries(entries).flatMap(([key, value]) => [prefix + key, value])]);
+    },
+    async put(key, value, { expirationTtl } = {}) {
+      const command = ['SET', prefix + key, String(value)];
+      if (expirationTtl) command.push('EX', expirationTtl);
+      await exec(command);
     },
     async delete(key) {
       await exec(['DEL', `${prefix}${key}`]);

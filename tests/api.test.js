@@ -188,16 +188,30 @@ test('极简今日选菜同步接口与 Upstash 纯 ASCII 编码正常', async (
   const store = new Map();
   const mockFetch = async (_url, init) => {
     assert.ok(/^[\x00-\x7F]*$/.test(init.body));
-    const [cmd, key, val] = JSON.parse(init.body);
+    const [cmd, key, val, ...options] = JSON.parse(init.body);
     if (cmd === 'SET') {
+      if (key.startsWith('fm:shopping:')) assert.deepEqual(options, ['EX', 30 * 86400]);
       store.set(key, val);
       return new Response(JSON.stringify({ result: 'OK' }), { status: 200 });
+    }
+    if (cmd === 'MGET') {
+      const result = [key, val, ...options].map((k) => store.get(k) ?? null);
+      return new Response(JSON.stringify({ result }));
+    }
+    if (cmd === 'MSET') {
+      const pairs = [key, val, ...options];
+      for (let i = 0; i < pairs.length; i += 2) store.set(pairs[i], pairs[i + 1]);
+      return new Response(JSON.stringify({ result: 'OK' }));
     }
     return new Response(JSON.stringify({ result: store.get(key) ?? null }), { status: 200 });
   };
   const upstash = createUpstashKV('https://demo.upstash.io/', 'token', { fetchImpl: mockFetch });
   await upstash.put('selection:current', JSON.stringify({ items: [{ name: '回锅肉' }] }));
   assert.equal(JSON.parse(await upstash.get('selection:current')).items[0].name, '回锅肉');
+  await upstash.put('shopping:鸡蛋', '1', { expirationTtl: 30 * 86400 });
+  assert.deepEqual(await upstash.getMany(['shopping:糖', 'shopping:鸡蛋', 'shopping:蒜']), [null, '1', null]);
+  await upstash.putMany({ 'selection:current': '菜单', 'calendar:2026-12': '记录' });
+  assert.deepEqual(await upstash.getMany(['selection:current', 'calendar:2026-12']), ['菜单', '记录']);
 });
 
 test('搜不到时手动添加自定义菜品（含自动选中、图片读取与删除清理）', async () => {
@@ -246,4 +260,392 @@ test('搜不到时手动添加自定义菜品（含自动选中、图片读取�
     env: { FAMILY_MENU_KV: kv },
   });
   assert.equal(imgAfterDel.status, 404);
+});
+
+test('双人共享点菜保留各自点菜人标识，支持实时查看与称呼更新', async () => {
+  const kv = createMemoryKV();
+
+  // 用户 A 点菜
+  await callApi(kv, {
+    path: '/api/selection/toggle',
+    method: 'POST',
+    body: {
+      dishId: 'dish-a',
+      name: '回锅肉',
+      cuisine: '川菜',
+      orderedById: 'u-alice',
+      orderedBy: '老婆',
+    },
+  });
+
+  // 用户 B 点菜（未设称呼）
+  await callApi(kv, {
+    path: '/api/selection/toggle',
+    method: 'POST',
+    body: {
+      dishId: 'dish-b',
+      name: '番茄炒蛋',
+      cuisine: '素菜',
+      orderedById: 'u-bob',
+      orderedBy: '',
+    },
+  });
+
+  // 任意一方读取今日菜单均可看到双方所点菜品与归属，且禁止缓存
+  const fetched = await callApi(kv, { path: '/api/selection' });
+  assert.equal(fetched.response.status, 200);
+  assert.match(fetched.response.headers.get('cache-control'), /no-store/);
+  assert.equal(fetched.response.headers.get('pragma'), 'no-cache');
+  assert.equal(fetched.data.selection.items.length, 2);
+  assert.equal(fetched.data.selection.items[0].orderedBy, '老婆');
+  assert.equal(fetched.data.selection.items[1].orderedById, 'u-bob');
+
+  // 用户 B 设置称呼后，今日菜单中 B 点的菜同步更新称呼，不影响 A 的菜
+  const renamed = await callApi(kv, {
+    path: '/api/selection/orderer',
+    method: 'PATCH',
+    body: { orderedById: 'u-bob', orderedBy: '老公' },
+  });
+  assert.equal(renamed.response.status, 200);
+  assert.equal(renamed.data.changed, true);
+  assert.equal(renamed.data.selection.items[0].orderedBy, '老婆');
+  assert.equal(renamed.data.selection.items[1].orderedBy, '老公');
+
+  // 自定义加菜并加入今天菜单也保留点菜人
+  const customRes = await callApi(kv, {
+    path: '/api/custom-dishes',
+    method: 'POST',
+    body: {
+      name: '青椒炒肉',
+      cuisine: '家常荤菜',
+      selectNow: true,
+      orderedById: 'u-bob',
+      orderedBy: '老公',
+    },
+  });
+  assert.equal(customRes.response.status, 201);
+  const customItem = customRes.data.selection.items.find((i) => i.name === '青椒炒肉');
+  assert.equal(customItem.orderedBy, '老公');
+  assert.equal(customItem.orderedById, 'u-bob');
+});
+
+test('双人「我也想吃（+1）」投票、撤回不误删及强制移除逻辑正确', async () => {
+  const kv = createMemoryKV();
+
+  // 1. A 先点「回锅肉」
+  const step1 = await callApi(kv, {
+    path: '/api/selection/toggle',
+    method: 'POST',
+    body: {
+      dishId: 'dish-hgr',
+      name: '回锅肉',
+      cuisine: '川菜',
+      orderedById: 'u-alice',
+      orderedBy: '老婆',
+    },
+  });
+  assert.equal(step1.data.action, 'added');
+  assert.equal(step1.data.selection.items[0].voters.length, 1);
+
+  // 2. B 点击同一道菜 -> 变成「我也想吃（+1）」，而不是误删 A 的菜
+  const step2 = await callApi(kv, {
+    path: '/api/selection/toggle',
+    method: 'POST',
+    body: {
+      dishId: 'dish-hgr',
+      name: '回锅肉',
+      cuisine: '川菜',
+      orderedById: 'u-bob',
+      orderedBy: '老公',
+    },
+  });
+  assert.equal(step2.data.action, 'me_too');
+  assert.equal(step2.data.selection.items.length, 1);
+  assert.equal(step2.data.selection.items[0].voters.length, 2);
+
+  // 3. B 改称呼，voters 中同步更新
+  const renamed = await callApi(kv, {
+    path: '/api/selection/orderer',
+    method: 'PATCH',
+    body: { orderedById: 'u-bob', orderedBy: '大厨' },
+  });
+  assert.equal(renamed.data.changed, true);
+  assert.equal(renamed.data.selection.items[0].voters[1].name, '大厨');
+
+  // 4. B 再点一次 -> 仅撤回自己的 +1，保留 A 想吃的菜
+  const step4 = await callApi(kv, {
+    path: '/api/selection/toggle',
+    method: 'POST',
+    body: {
+      dishId: 'dish-hgr',
+      name: '回锅肉',
+      orderedById: 'u-bob',
+      orderedBy: '大厨',
+    },
+  });
+  assert.equal(step4.data.action, 'unvoted');
+  assert.equal(step4.data.selection.items.length, 1);
+  assert.equal(step4.data.selection.items[0].voters.length, 1);
+  assert.equal(step4.data.selection.items[0].voters[0].id, 'u-alice');
+
+  // 5. B 再次 +1 后，通过 forceRemove 彻底从菜单移除
+  await callApi(kv, {
+    path: '/api/selection/toggle',
+    method: 'POST',
+    body: {
+      dishId: 'dish-hgr',
+      name: '回锅肉',
+      orderedById: 'u-bob',
+      orderedBy: '大厨',
+    },
+  });
+  const step5 = await callApi(kv, {
+    path: '/api/selection/toggle',
+    method: 'POST',
+    body: {
+      dishId: 'dish-hgr',
+      name: '回锅肉',
+      orderedById: 'u-bob',
+      forceRemove: true,
+    },
+  });
+  assert.equal(step5.data.action, 'removed');
+  assert.equal(step5.data.selection.items.length, 0);
+});
+
+test('自定义上传菜品默认归入「小李家常菜」且不再强行排在全部首页第一位', async () => {
+  const kv = createMemoryKV();
+  const created = await callApi(kv, {
+    path: '/api/custom-dishes',
+    method: 'POST',
+    body: {
+      name: '秘制小李红烧肉',
+      selectNow: false,
+    },
+  });
+  assert.equal(created.response.status, 201);
+  assert.equal(created.data.dish.cuisine, '小李家常菜');
+
+  // 全部首页第 1 位不应被自创菜霸占，且顶部 Tab 含「小李家常菜」计数
+  const home = await listOpenRecipes({ kv, cuisine: '全部', page: 1, pageSize: 12 });
+  assert.notEqual(home.items[0].id, created.data.dish.id);
+  const customTab = home.cuisines.find((c) => c.name === '小李家常菜');
+  assert.ok(customTab);
+  assert.equal(customTab.count, 1);
+
+  // 切换到「小李家常菜」Tab 可直接查看所有自定义菜品
+  const brandList = await listOpenRecipes({ kv, cuisine: '小李家常菜', page: 1, pageSize: 12 });
+  assert.equal(brandList.items.length, 1);
+  assert.equal(brandList.items[0].id, created.data.dish.id);
+});
+
+test('两人共享同一份买菜清单，勾选独立同步，用量变动需重新确认', async () => {
+  const kv = createMemoryKV();
+  const toggle = (dishId, name, orderedById) => callApi(kv, {
+    path: '/api/selection/toggle', method: 'POST', body: { dishId, name, orderedById },
+  });
+  const list = async () => (await callApi(kv, { path: '/api/selection?shopping=1' })).data.shopping;
+  const check = (id, checked) => callApi(kv, { path: '/api/shopping', method: 'PATCH', body: { id, checked } });
+  const tomato = 'extra-fanqie-chaodan';
+  const soup = 'htc-' + encodeURIComponent('紫菜蛋花汤');
+  assert.deepEqual(await list(), { items: [], missing: [] });
+  await toggle(tomato, '番茄炒蛋', 'a');
+  const first = await list();
+  const eggs = first.items.find((item) => item.name === '鸡蛋');
+  assert.equal(eggs.amount, '3个');
+  const sugar = first.items.find((item) => item.name.startsWith('白糖'));
+  await Promise.all([check(eggs.id, true), check(sugar.id, true)]);
+  await toggle(tomato, '番茄炒蛋', 'b');
+  await callApi(kv, { path: '/api/selection/' + tomato, method: 'PATCH', body: { done: true, note: '少糖' } });
+  const shared = await list();
+  assert.equal(shared.items.filter((item) => item.checked).length, 2);
+  assert.equal(shared.items.find((item) => item.name === '鸡蛋').amount, '3个');
+  await toggle(soup, '紫菜蛋花汤', 'b');
+  const changed = await list();
+  const moreEggs = changed.items.find((item) => item.name === '鸡蛋');
+  assert.equal(moreEggs.amount, '5个');
+  assert.equal(moreEggs.checked, false);
+  assert.deepEqual(moreEggs.sources, ['番茄炒蛋', '紫菜蛋花汤']);
+  assert.equal(changed.items.find((item) => item.id === sugar.id).checked, true);
+  assert.equal((await check(eggs.id, true)).response.status, 409);
+  assert.equal((await check(moreEggs.id, 'false')).response.status, 400);
+  await check(sugar.id, false);
+  assert.ok((await list()).items.every((item) => !item.checked));
+  const { data } = await callApi(kv, { path: '/api/selection' });
+  assert.equal(data.shopping, undefined);
+  assert.equal(data.selection.items[0].note, '少糖');
+  assert.equal(data.selection.items[0].voters.length, 2);
+  await callApi(kv, { path: '/api/selection', method: 'DELETE' });
+  assert.deepEqual(await list(), { items: [], missing: [] });
+  await toggle(tomato, '番茄炒蛋', 'a');
+  assert.ok((await list()).items.every((item) => !item.checked));
+});
+
+test('自建菜参与清单，未填写食材的菜明确提示，移除后更新', async () => {
+  const kv = createMemoryKV();
+  const add = (name, ingredients) => callApi(kv, {
+    path: '/api/custom-dishes', method: 'POST', body: { name, ingredients, selectNow: true },
+  });
+  await add('小炒土豆', ['土豆 300g', '盐 少许']);
+  const other = await add('土豆泥', ['马铃薯 0.5公斤']);
+  await add('家里的菜', []);
+  const path = '/api/selection?shopping=1';
+  const { data, response } = await callApi(kv, { path });
+  assert.match(response.headers.get('cache-control'), /no-store/);
+  assert.deepEqual(data.shopping.missing, ['家里的菜']);
+  assert.equal(data.shopping.items.find((item) => item.name === '土豆').amount, '800克');
+  await callApi(kv, {
+    path: '/api/selection/toggle', method: 'POST', body: { dishId: other.data.dish.id, forceRemove: true },
+  });
+  const next = await callApi(kv, { path });
+  assert.equal(next.data.shopping.items.find((item) => item.name === '土豆').amount, '300克');
+});
+
+test('帮我选搭配荤菜、素菜和凉菜，保留原投票与备注，重复提交不会取消菜品', async () => {
+  const kv = createMemoryKV();
+  const suggest = async () => (await callApi(kv, { path: '/api/recipes/meal' })).data.groups;
+  const groups = await suggest();
+  assert.equal(groups.length, 3);
+  for (const [i, group] of groups.entries()) {
+    const cuisines = [['家常荤菜', '海鲜'], ['素菜'], ['凉菜']][i];
+    assert.ok(group.length >= 2 && group.every((dish) => cuisines.includes(dish.cuisine)));
+    assert.equal(new Set(group.map((dish) => dish.id)).size, group.length);
+  }
+  const [first] = groups[0];
+  await callApi(kv, {
+    path: '/api/selection/toggle', method: 'POST',
+    body: { dishId: first.id, name: first.name, orderedById: 'a', note: '少辣' },
+  });
+  const submit = (ids) => callApi(kv, {
+    path: '/api/selection/meal', method: 'POST', body: { ids, orderedById: 'b' },
+  });
+  const ids = groups.map(([dish]) => dish.id);
+  assert.equal((await submit([first.id, first.id, ids[2]])).response.status, 400);
+  const oldMeal = await submit([ids[0], ids[1], 'htc-' + encodeURIComponent('紫菜蛋花汤')]);
+  assert.equal(oldMeal.response.status, 400);
+  assert.match(oldMeal.data.error, /凉菜/);
+  assert.equal((await submit(ids)).data.added, 2);
+  const { data } = await submit(ids);
+  assert.equal(data.added, 0);
+  assert.deepEqual(data.selection.items.map((dish) => dish.dishId), ids);
+  assert.deepEqual(data.selection.items.map((dish) => dish.orderedById), ['a', 'b', 'b']);
+  assert.equal(data.selection.items[0].note, '少辣');
+  assert.ok((await suggest()).flat().every((dish) => !ids.includes(dish.id)));
+
+  // 清空当餐菜单后，仍优先跳过最近标记做好的菜。
+  const coldDish = ids[2];
+  await callApi(kv, {
+    path: '/api/selection/' + encodeURIComponent(coldDish), method: 'PATCH', body: { done: true },
+  });
+  await callApi(kv, { path: '/api/selection', method: 'DELETE' });
+  const cleared = (await callApi(kv, { path: '/api/selection' })).data.selection;
+  assert.deepEqual(cleared.recentDone, [coldDish]);
+  assert.ok((await suggest())[2].every((dish) => dish.id !== coldDish));
+});
+
+test('移除再撤销保留双人投票、备注、完成状态与备菜进度，过期或重复撤销无效', async (t) => {
+  const kv = createMemoryKV();
+  const dishId = 'extra-fanqie-chaodan';
+  const toggle = (body) => callApi(kv, {
+    path: '/api/selection/toggle', method: 'POST',
+    body: { dishId, name: '番茄炒蛋', allowUndo: true, ...body },
+  });
+  const undo = (expires) => callApi(kv, {
+    path: '/api/selection/undo', method: 'POST', body: { dishId, expires },
+  });
+  const list = async () => (await callApi(kv, { path: '/api/selection?shopping=1' })).data;
+  await toggle({ orderedById: 'a' });
+  await toggle({ orderedById: 'b' });
+  await callApi(kv, { path: '/api/selection/' + dishId, method: 'PATCH', body: { done: true, note: '少盐' } });
+  const before = await list();
+  const id = before.shopping.items[0].id;
+  await callApi(kv, { path: '/api/shopping', method: 'PATCH', body: { id, checked: true } });
+  const remove = async () => (await toggle({ forceRemove: true })).data.selection.lastRemoved.expires;
+  const expires = await remove();
+  assert.equal((await list()).selection.items.length, 0);
+  assert.equal((await undo(expires)).response.status, 200);
+  const restored = await list();
+  assert.deepEqual(restored.selection.items, before.selection.items);
+  assert.ok(restored.shopping.items.find((row) => row.id === id).checked);
+  assert.equal((await undo(expires)).response.status, 409);
+  const late = await remove();
+  t.mock.method(Date, 'now', () => late + 1);
+  assert.equal((await undo(late)).response.status, 409);
+  assert.equal((await list()).selection.items.length, 0);
+});
+
+test('冰箱按主料推荐，重复加菜不会撤票，拒绝无效输入', async () => {
+  const kv = createMemoryKV();
+  const search = (ingredients) => callApi(kv, {
+    path: '/api/recipes/fridge', method: 'POST', body: { ingredients },
+  });
+  for (const invalid of [null, [' '], [123], ['菜'.repeat(21)], Array(41).fill('蛋')]) {
+    assert.equal((await search(invalid)).response.status, 400);
+  }
+  const { ready } = (await search(['西红柿', '鸡蛋'])).data;
+  const dish = ready.find((d) => d.name === '番茄炒蛋');
+  const add = (orderedById) => callApi(kv, {
+    path: '/api/selection/toggle', method: 'POST',
+    body: { dishId: dish.id, name: dish.name, orderedById, addOnly: true },
+  });
+  await add('a');
+  await add('a');
+  const { selection } = (await add('b')).data;
+  assert.equal(selection.items.length, 1);
+  assert.deepEqual(selection.items[0].voters.map((v) => v.id), ['a']);
+});
+
+test('日历按北京时间跨月记录，撤销只改原日期，清空菜单保留历史与备注', async (t) => {
+  const kv = createMemoryKV();
+  const time = t.mock.method(Date, 'now', () => Date.parse('2026-12-31T15:59:00Z'));
+  const api = async (path, method = 'GET', body) => (await callApi(kv, { path, method, body })).data;
+  const day = '2026-12-31';
+  const history = async () => (await api('/api/calendar?month=2026-12')).days;
+  const dishId = 'extra-fanqie-chaodan';
+  const update = (body) => api('/api/selection/' + dishId, 'PATCH', body);
+  await api('/api/selection/toggle', 'POST', { dishId, name: '番茄炒蛋', orderedById: 'a' });
+  assert.deepEqual(await history(), {});
+  await update({ done: true });
+  await update({ done: true });
+  await update({ note: '少糖' });
+  assert.equal((await history())[day].length, 1);
+  assert.equal((await history())[day][0].note, '少糖');
+  time.mock.mockImplementation(() => Date.parse('2026-12-31T16:01:00Z'));
+  await update({ done: false });
+  assert.deepEqual(await history(), {});
+  await update({ done: true });
+  await api('/api/selection', 'DELETE');
+  const date = '2027-01-01';
+  const repeat = () => api('/api/selection/repeat', 'POST', { date, orderedById: 'b' });
+  const result = await repeat();
+  assert.equal(result.added, 1);
+  const [item] = result.selection.items;
+  assert.equal(item.done, false);
+  assert.equal(item.orderedById, 'b');
+  assert.equal(item.note, '少糖');
+  assert.equal((await repeat()).added, 0);
+  await update({ note: '加糖', done: true });
+  const read = async () => (await api('/api/calendar?month=2027-01')).days[date];
+  assert.equal((await read()).length, 1);
+  assert.equal((await read())[0].note, '加糖');
+  await update({ done: false });
+  assert.equal((await read())[0].note, '少糖');
+});
+
+test('删除自建菜后仍能看历史，复点跳过已删除的菜，日期参数需有效', async () => {
+  const kv = createMemoryKV();
+  const call = (path, method = 'GET', body) => callApi(kv, { path, method, body });
+  const date = new Date(Date.now() + 8 * 3600000).toISOString().slice(0, 10);
+  const history = () => call('/api/calendar?month=' + date.slice(0, 7));
+  const repeat = (date) => call('/api/selection/repeat', 'POST', { date });
+  const { dish } = (await call('/api/custom-dishes', 'POST', { name: '小炒', selectNow: true })).data;
+  await call('/api/selection/' + dish.id, 'PATCH', { done: true });
+  await call('/api/selection', 'DELETE');
+  await call('/api/custom-dishes/' + dish.id, 'DELETE');
+  const [record] = (await history()).data.days[date];
+  assert.equal(record.name, '小炒');
+  assert.equal(record.unavailable, true);
+  assert.equal((await repeat(date)).response.status, 404);
+  assert.equal((await repeat('2026-02-29')).response.status, 400);
+  assert.equal((await call('/api/calendar?month=2026-13')).response.status, 400);
 });

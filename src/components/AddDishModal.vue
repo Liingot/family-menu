@@ -3,7 +3,9 @@ import { ref, watch } from 'vue';
 import { Camera, Plus, UtensilsCrossed, X } from 'lucide-vue-next';
 import { api } from '../api/client.js';
 import { compressDishImage } from '../utils/image.js';
-import { CUISINE_LIST } from '../../shared/cuisines.js';
+import { CUISINE_LIST, CUSTOM_CUISINE } from '../../shared/cuisines.js';
+
+const MODAL_CUISINES = [CUSTOM_CUISINE, ...CUISINE_LIST];
 
 const props = defineProps({
   open: {
@@ -16,14 +18,22 @@ const props = defineProps({
   },
   initialCuisine: {
     type: String,
-    default: '家常荤菜',
+    default: CUSTOM_CUISINE,
+  },
+  ordererName: {
+    type: String,
+    default: '',
+  },
+  deviceId: {
+    type: String,
+    default: '',
   },
 });
 
 const emit = defineEmits(['close', 'created', 'toast']);
 
 const name = ref('');
-const cuisine = ref('家常荤菜');
+const cuisine = ref(CUSTOM_CUISINE);
 const tagline = ref('');
 const cookTime = ref('25分钟');
 const ingredientsText = ref('');
@@ -40,7 +50,7 @@ watch(
   (isOpen) => {
     if (isOpen) {
       name.value = props.initialName || '';
-      cuisine.value = CUISINE_LIST.includes(props.initialCuisine) ? props.initialCuisine : '家常荤菜';
+      cuisine.value = CUSTOM_CUISINE;
       tagline.value = '';
       cookTime.value = '25分钟';
       ingredientsText.value = '';
@@ -97,6 +107,8 @@ async function handleSubmit() {
       steps,
       imageDataUrl: imageDataUrl.value,
       selectNow: selectNow.value,
+      orderedBy: props.ordererName,
+      orderedById: props.deviceId,
     });
     emit('created', res);
     emit('close');
@@ -197,10 +209,12 @@ async function handleSubmit() {
 
           <!-- 菜系 -->
           <div>
-            <label class="block text-xs font-semibold text-ink-700 mb-1.5">菜品分类</label>
+            <label class="block text-xs font-semibold text-ink-700 mb-1.5">
+              菜品分类 <span class="font-normal text-ink-500">（默认存放于「{{ CUSTOM_CUISINE }}」）</span>
+            </label>
             <div class="flex flex-wrap gap-1.5">
               <button
-                v-for="c in CUISINE_LIST"
+                v-for="c in MODAL_CUISINES"
                 :key="c"
                 type="button"
                 :aria-pressed="cuisine === c"

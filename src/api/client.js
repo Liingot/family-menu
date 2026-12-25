@@ -1,8 +1,11 @@
 async function request(path, options = {}) {
-  const { method = 'GET', body } = options;
+  const { method = 'GET', body, noCache = false } = options;
   const headers = {};
   if (body !== undefined) {
     headers['Content-Type'] = 'application/json';
+  }
+  if (noCache) {
+    headers['Cache-Control'] = 'no-cache';
   }
 
   let res;
@@ -10,6 +13,7 @@ async function request(path, options = {}) {
     res = await fetch(path, {
       method,
       headers,
+      cache: noCache ? 'no-store' : undefined,
       body: body !== undefined ? JSON.stringify(body) : undefined,
     });
   } catch {
@@ -55,10 +59,34 @@ export const api = {
   deleteCustomDish(id) {
     return request(`/api/custom-dishes/${encodeURIComponent(id)}`, { method: 'DELETE' });
   },
-  getSelection() {
-    return request('/api/selection');
+  getSelection(shopping = false) {
+    return request(`/api/selection?_t=${Date.now()}${shopping ? '&shopping=1' : ''}`, { noCache: true });
   },
-  toggleSelection(dish) {
+  checkIngredient({ id, checked }) {
+    return request('/api/shopping', { method: 'PATCH', body: { id, checked } });
+  },
+  updateShopping(body) {
+    return request('/api/shopping', { method: 'PATCH', body });
+  },
+  getMeal() {
+    return request('/api/recipes/meal', { noCache: true });
+  },
+  matchFridge(ingredients) {
+    return request('/api/recipes/fridge', { method: 'POST', body: { ingredients } });
+  },
+  getCalendar(month) {
+    return request('/api/calendar?' + new URLSearchParams({ month }), { noCache: true });
+  },
+  repeatMeal(body) {
+    return request('/api/selection/repeat', { method: 'POST', body });
+  },
+  addMeal(body) {
+    return request('/api/selection/meal', { method: 'POST', body });
+  },
+  undoRemoval(body) {
+    return request('/api/selection/undo', { method: 'POST', body });
+  },
+  toggleSelection(dish, orderer = {}, { forceRemove = false, allowUndo = true, addOnly = false } = {}) {
     return request('/api/selection/toggle', {
       method: 'POST',
       body: {
@@ -66,7 +94,18 @@ export const api = {
         name: dish.name,
         cuisine: dish.cuisine,
         image: dish.image,
+        orderedBy: orderer.orderedBy || '',
+        orderedById: orderer.orderedById || '',
+        forceRemove,
+        addOnly,
+        allowUndo,
       },
+    });
+  },
+  updateOrdererName({ orderedById, orderedBy }) {
+    return request('/api/selection/orderer', {
+      method: 'PATCH',
+      body: { orderedById, orderedBy },
     });
   },
   updateSelectionItem(dishId, payload) {

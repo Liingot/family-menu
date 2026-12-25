@@ -2,8 +2,9 @@
 import howToCook from './howtocook.json' with { type: 'json' };
 import homeRecipes from './home-recipes.json' with { type: 'json' };
 import lightRecipes from './light-recipes.json' with { type: 'json' };
-import { CUISINE_LIST } from '../shared/cuisines.js';
+import { CUISINE_LIST, CUSTOM_CUISINE } from '../shared/cuisines.js';
 import { getCustomDishById, getCustomDishes } from './custom-dishes.js';
+import { fridgeNames } from './ingredients.js';
 
 const JSDELIVR_TREE_URL =
   'https://data.jsdelivr.com/v1/package/gh/Anduin2017/HowToCook@master?structure=flat';
@@ -15,7 +16,7 @@ const GITHUB_RAW_BASE = 'https://raw.githubusercontent.com/Anduin2017/HowToCook/
 const INDEX_CACHE_KEY = 'open_recipes:updates:v1';
 const INDEX_TTL_MS = 6 * 60 * 60 * 1000; // 6 小时刷新一次最新开源仓库
 
-export { CUISINE_LIST };
+export { CUISINE_LIST, CUSTOM_CUISINE };
 
 let memoryIndex = null;
 let memoryIndexAt = 0;
@@ -390,14 +391,87 @@ function shuffleHome(items, seed) {
   return shuffled;
 }
 
+function isSoup({ cuisine, name }) {
+  return cuisine === '汤羹' || /汤$|汤羹$|汤面|上汤/.test(name);
+}
+
+// 只用有本地食材和做法的菜谱，换菜时不用逐道请求详情。
+const mealDishes = [...catalog.values()].filter((dish) => !isSoup(dish));
+const mealGroups = [
+  mealDishes.filter((d) => ['家常荤菜', '海鲜'].includes(d.cuisine)),
+  mealDishes.filter((d) => d.cuisine === '素菜'),
+  mealDishes.filter((d) => d.cuisine === '凉菜'),
+];
+
+function fridgeName(name) {
+  return normalize(name.trim())
+    .replace(/^(?:新鲜|鲜活|去皮|泡发好的|泡发|水发|已吐沙活|净|带皮|带骨|去骨)/, '')
+    .replace(/^熟透大番茄$/, '番茄').replace(/^长茄子$/, '茄子')
+    .replace(/^(?:青辣椒|尖椒)$/, '青椒').replace(/^大白菜(?:嫩叶)?$/, '白菜')
+    .replace(/^[干黑]木耳$/, '木耳').replace(/^[干鲜]香菇$/, '香菇')
+    .replace(/^(?:内[酯脂]|北|南|白|嫩|老)豆腐$/, '豆腐')
+    .replace(/^(?:猪小排|肋排|猪排骨)$/, '排骨').replace(/^鸡腿[肉块]$/, '鸡腿')
+    .replace(/^(?:鸡|鸡丁|鸡块|三黄鸡块)$/, '鸡肉').replace(/^鸡蛋[清黄]$/, '鸡蛋').replace(/^鸡(?:全翅|翅中)$/, '鸡翅')
+    .replace(/^(?:猪?肉[末沫馅丝]?|纯?瘦肉|猪里脊|里脊肉)$/, '猪肉')
+    .replace(/^(?:牛肉末|牛里脊)$/, '牛肉').replace(/^猪?五花肉(?:薄片|条)?$/, '五花肉')
+    .replace(/^[鲜大海]虾$/, '虾').replace(/^普通可乐$/, '可乐')
+    .replace(/^米$/, '大米').replace(/^(?:冷饭|剩饭|熟米饭)$/, '米饭').replace(/^[干鲜]面条$/, '面条')
+    .replace(/^小油菜$/, '油菜').replace(/^脆山药$/, '山药').replace(/^手枪腿$/, '鸡腿');
+}
+
+function fridgeDish({ id, name, cuisine, image, cookTime, ingredients }) {
+  const lines = ingredients ?? localDetails.get(id)?.ingredients ?? [];
+  const main = [...new Set(fridgeNames(lines).map(fridgeName))];
+  // 部分开源配方的计量段会漏写菜名里的主料，避免误报只用牛肉就能炒尖椒。
+  if (main.length && name.includes('尖椒') && !main.includes('青椒')) main.push('青椒');
+  if (main.length && name.endsWith('饭') && !main.some((i) => /米|饭/.test(i))) main.push('米饭');
+  return { id, name, image, cuisine, cookTime, main };
+}
+
+// 静态菜谱只解析一次，自建菜保持与当前菜单库一致。
+let fridgeIndex;
+export async function matchFridge(kv, ingredients) {
+  const ready = [];
+  const almost = [];
+  const available = new Set(ingredients.map(fridgeName).filter(Boolean));
+  if (!available.size) return { ready, almost };
+  fridgeIndex ??= mealDishes.map(fridgeDish);
+  const custom = (await getCustomDishes(kv)).filter((d) => !isSoup(d)).map(fridgeDish);
+  for (const { main, ...dish } of [...custom, ...fridgeIndex]) {
+    if (!main.length || main.length > available.size + 1) continue;
+    const matched = main.filter((name) => available.has(name));
+    if (!matched.length || main.length - matched.length > 1) continue;
+    const missing = main.filter((name) => !available.has(name));
+    (missing.length ? almost : ready).push({ ...dish, matched, missing });
+  }
+  const bestMatch = (a, b) => b.matched.length - a.matched.length;
+  return { ready: ready.sort(bestMatch), almost: almost.sort(bestMatch) };
+}
+
+export function suggestMeal({ items, recentDone = [] }) {
+  const selected = new Set(items.map((dish) => dish.dishId));
+  return mealGroups.map((group) => {
+    const available = group.filter((dish) => !selected.has(dish.id));
+    const fresh = available.filter((dish) => !recentDone.includes(dish.id));
+    return shuffleHome(fresh.length >= 2 ? fresh : available, 1 + Math.floor(Math.random() * 0xffffffff))
+      .slice(0, 10).map(({ id, name, image, cuisine, cookTime }) => ({ id, name, image, cuisine, cookTime }));
+  });
+}
+
+export function resolveMeal(ids) {
+  if (!Array.isArray(ids) || ids.length !== mealGroups.length) return null;
+  const dishes = mealGroups.map((group, i) => group.find((dish) => dish.id === ids[i]));
+  return dishes.every(Boolean) ? dishes : null;
+}
+
 // 按北京时间轮换，避开本次首页的前 12 道，四个类别各取一道。
 function dailyRecommendations(items, batch) {
   const day = Math.floor((Date.now() + 8 * 3600000) / 86400000);
   const offset = Number.isSafeInteger(+batch) && +batch >= 0 ? +batch : 0;
   const groups = [[], [], [], []];
   for (const item of items.slice(12)) {
-    if (item.cuisine === '早餐') continue;
-    const index = ['素菜', '汤羹', '主食'].indexOf(item.cuisine) + 1;
+    if (item.cuisine === '早餐' || item.source === 'custom' || isSoup(item)) continue;
+    const index = ['素菜', '凉菜', '主食'].indexOf(item.cuisine) + 1;
     groups[index].push(item);
   }
   return groups.map((group, i) => group[(day + offset % group.length + i) % group.length]);
@@ -426,9 +500,9 @@ export async function listOpenRecipes({
   const ordered = isHome && Number.isInteger(order) && order > 0 && order <= 0xffffffff
     ? shuffleHome(openAll, order) : openAll;
 
-  // 家庭自己添加的菜品排在最前，与在线开源菜谱合并统一筛选和分页
+  // 自定义上传菜品统一归集到「小李家常菜」Tab，不再强行置顶霸占首页第一位
   const customMetas = customAll.map(({ ingredients, steps, tips, ...meta }) => meta);
-  const all = [...customMetas, ...ordered];
+  const all = [...ordered, ...customMetas];
   const customTerms = new Map(customAll.map((d) => [d.id, ingredientTerms(d.ingredients || [])]));
 
   const counts = {};
@@ -437,19 +511,27 @@ export async function listOpenRecipes({
   }
   const cuisineTabs = [
     { name: '全部', count: all.length },
+    { name: CUSTOM_CUISINE, count: customMetas.length },
     ...CUISINE_LIST.map((name) => ({ name, count: counts[name] || 0 })),
   ];
 
   const terms = keyword.split(/[\s,，、]+/).filter(Boolean);
   const filtered = all.filter((item) => {
-    if (safeCuisine && safeCuisine !== '全部' && item.cuisine !== safeCuisine) return false;
+    if (safeCuisine === CUSTOM_CUISINE) {
+      if (item.source !== 'custom' && item.cuisine !== CUSTOM_CUISINE) return false;
+    } else if (safeCuisine && safeCuisine !== '全部' && item.cuisine !== safeCuisine) {
+      return false;
+    }
     if (!terms.length) return true;
     const fields = [item.name, normalize(item.name), item.cuisine, searchTerms.get(item.id) || customTerms.get(item.id)].join(' ');
     return terms.every((term) => fields.includes(term));
   });
 
-  // 同名优先，其次菜名匹配，最后才是配料命中。
-  if (keyword) {
+  if (isHome) {
+    // 分页前稳定排序，保留同一批次内的随机顺序，不影响分类和主动搜索。
+    filtered.sort((a, b) => Number(isSoup(a)) - Number(isSoup(b)));
+  } else if (keyword) {
+    // 同名优先，其次菜名匹配，最后才是配料命中。
     const rank = ({ name }) => {
       const canonical = normalize(name);
       if (canonical === keyword) return 0;
@@ -466,7 +548,7 @@ export async function listOpenRecipes({
 
   return {
     source: '家庭菜谱 · HowToCook',
-    recommendations: safePage === 1 && isHome ? dailyRecommendations(ordered, batch) : [],
+    recommendations: safePage === 1 && isHome ? dailyRecommendations(filtered, batch) : [],
     cuisines: cuisineTabs,
     items,
     page: safePage,
@@ -652,6 +734,24 @@ function parseMarkdownToDetail(meta, content) {
     tips,
     hasStepPhotos: steps.some((s) => Boolean(s.image)),
   };
+}
+
+// 清单轮询时直接读内置食材，只批量查询一次自建菜，避免逐道拉取完整图解。
+export async function getMenuIngredients(kv, items) {
+  const custom = items.some((item) => item.dishId.startsWith('custom-'))
+    ? await getCustomDishes(kv) : [];
+  const customById = new Map(custom.map((dish) => [dish.id, dish.ingredients]));
+  return Promise.all(items.map(async ({ dishId, name }) => {
+    let ingredients = localDetails.get(dishId)?.ingredients || customById.get(dishId);
+    if (!ingredients && dishId.startsWith('htc-')) {
+      try {
+        ingredients = (await getOpenRecipeDetail({ kv, id: dishId })).ingredients;
+      } catch {
+        // 单道在线菜谱失效时，仍显示其余清单并提示缺漏。
+      }
+    }
+    return { dishId, name, ingredients: ingredients || [] };
+  }));
 }
 
 export async function getOpenRecipeDetail({ kv, id, fetchImpl = fetch }) {

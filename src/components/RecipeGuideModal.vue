@@ -1,6 +1,6 @@
 <script setup>
 import { ref, watch, onMounted, onUnmounted } from 'vue';
-import { Check, Clock, Flame, Plus, Sparkles, Star, Trash2, UtensilsCrossed, X } from 'lucide-vue-next';
+import { Check, Clock, Flame, Heart, Plus, Sparkles, Star, Trash2, UtensilsCrossed, X } from 'lucide-vue-next';
 import CookingStageIcon from './CookingStageIcon.vue';
 
 const props = defineProps({
@@ -19,6 +19,14 @@ const props = defineProps({
   selected: {
     type: Boolean,
     default: false,
+  },
+  voteState: {
+    type: String,
+    default: 'none',
+  },
+  orderedByText: {
+    type: String,
+    default: '',
   },
   busy: {
     type: Boolean,
@@ -302,15 +310,35 @@ function handleDeleteCustom() {
             :disabled="busy"
             class="flex-1 h-12 rounded-2xl text-base font-bold flex items-center justify-center gap-2 transition active:scale-[0.99] disabled:opacity-60"
             :class="
-              selected
-                ? 'bg-herb-500 text-white shadow-sm'
-                : 'bg-warm-500 hover:bg-warm-600 text-white shadow-sm'
+              voteState === 'both'
+                ? 'bg-rose-500 hover:bg-rose-600 text-white shadow-sm'
+                : voteState === 'other'
+                  ? 'bg-rose-500 hover:bg-rose-600 text-white shadow-sm'
+                  : selected
+                    ? 'bg-herb-500 text-white shadow-sm'
+                    : 'bg-warm-500 hover:bg-warm-600 text-white shadow-sm'
             "
             @click="emit('toggle', dish)"
           >
-            <Check v-if="selected" class="w-5 h-5" :stroke-width="2.8" />
+            <Heart
+              v-if="voteState === 'both' || voteState === 'other'"
+              class="w-5 h-5"
+              :class="voteState === 'both' ? 'fill-white' : ''"
+              :stroke-width="2.4"
+            />
+            <Check v-else-if="selected" class="w-5 h-5" :stroke-width="2.8" />
             <Plus v-else class="w-5 h-5" :stroke-width="2.8" />
-            <span>{{ selected ? '已选进今天菜单（再点取消）' : '想吃这道菜 · 加入今天菜单' }}</span>
+            <span>
+              {{
+                voteState === 'both'
+                  ? '两人都想吃 · 必做（再点撤回+1）'
+                  : voteState === 'other'
+                    ? `${orderedByText || 'TA'}已点 · 我也想吃（+1）`
+                    : selected
+                      ? '已选进今天菜单（再点取消）'
+                      : '想吃这道菜 · 加入今天菜单'
+              }}
+            </span>
           </button>
         </div>
       </div>
